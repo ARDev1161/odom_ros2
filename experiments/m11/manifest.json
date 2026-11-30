@@ -1,0 +1,124 @@
+{
+  "schema": 1,
+  "robots": {
+    "turtlebot3": {
+      "drive": "differential",
+      "upstream": "https://github.com/ROBOTIS-GIT/turtlebot3_simulations",
+      "sources": {
+        "wheel": [
+          "encoder"
+        ],
+        "imu": [
+          "imu"
+        ],
+        "rf2o": [
+          "lidar"
+        ]
+      },
+      "planned": {
+        "vision": [
+          "rgb"
+        ]
+      }
+    },
+    "jackal": {
+      "drive": "skid_steer",
+      "upstream": "https://github.com/clearpathrobotics/clearpath_simulator",
+      "sources": {
+        "wheel": [
+          "encoder"
+        ],
+        "imu_a": [
+          "imu_a"
+        ],
+        "imu_b": [
+          "imu_b"
+        ],
+        "rf2o": [
+          "lidar"
+        ],
+        "gnss": [
+          "gnss"
+        ]
+      },
+      "planned": {
+        "vision": [
+          "rgb"
+        ],
+        "lidar3d": [
+          "lidar3d"
+        ]
+      }
+    },
+    "ridgeback": {
+      "drive": "mecanum",
+      "upstream": "https://github.com/clearpathrobotics/clearpath_simulator",
+      "sources": {
+        "wheel": [
+          "encoder"
+        ],
+        "imu": [
+          "imu"
+        ],
+        "rf2o_a": [
+          "lidar_a"
+        ],
+        "rf2o_b": [
+          "lidar_b"
+        ]
+      },
+      "planned": {
+        "flow": [
+          "down_camera"
+        ],
+        "vio": [
+          "rgbd",
+          "imu"
+        ],
+        "aruco": [
+          "rgbd"
+        ],
+        "uwb": [
+          "uwb"
+        ]
+      }
+    },
+    "x500": {
+      "drive": "aerial",
+      "upstream": "https://github.com/PX4/PX4-Autopilot",
+      "sources": {
+        "imu": [
+          "imu"
+        ],
+        "gnss": [
+          "gnss"
+        ]
+      },
+      "planned": {
+        "flow": [
+          "down_camera"
+        ],
+        "vision": [
+          "rgb"
+        ]
+      }
+    }
+  },
+  "worlds": [
+    "calibration_arena",
+    "warehouse",
+    "office",
+    "outdoor_course"
+  ],
+  "scenarios": [
+    "nominal",
+    "dropout",
+    "recovery",
+    "physical_slip",
+    "occlusion",
+    "bias",
+    "delay",
+    "duplicate"
+  ],
+  "status": "planned_not_spawn_verified"
+}
