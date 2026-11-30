@@ -1,0 +1,12 @@
+uint8 GAUSSIAN_MIXTURE=0
+uint8 WEIGHTED_PARTICLES=1
+builtin_interfaces/Time stamp
+uint64 timeline_epoch
+string<=128 map_frame
+string<=128 base_frame
+string<=128 evidence_stream
+uint64 evidence_epoch
+uint64 evidence_sequence
+uint8 kind
+bool[3] observed_axes
+GlobalHypothesis[<=4096] hypotheses
