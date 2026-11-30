@@ -13,6 +13,10 @@
 #include <geometry_msgs/msg/twist_with_covariance_stamped.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <sensor_msgs/msg/imu.hpp>
+#ifdef WITH_LIDAR_EVIDENCE
+#include <sensor_msgs/msg/laser_scan.hpp>
+#include <odom/processors/lidar_evidence.hpp>
+#endif
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <std_srvs/srv/set_bool.hpp>
@@ -52,7 +56,10 @@ struct Input {
     std::optional<odom::Stamp> admission_floor;
     int depth{10};
     bool reliable{};
-    rclcpp::SubscriptionBase::SharedPtr subscription;
+    rclcpp::SubscriptionBase::SharedPtr subscription,quality_subscription;
+    std::string scan_topic;
+    std::unique_ptr<odom::ISourceProcessor> scan_processor;
+    std::size_t scan_max_beams{};
 };
 class Node final:public rclcpp_lifecycle::LifecycleNode {
     using Odom=nav_msgs::msg::Odometry;
@@ -124,10 +131,36 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
         if(!map_observation(m,v,cov,in.indices,in.override_cov)){++in.bad;return;}
         fusion_->submit(m);
     }
+#ifdef WITH_LIDAR_EVIDENCE
+    void receive_scan(const std::string& id,const sensor_msgs::msg::LaserScan& scan){
+        if(!active_||!fusion_||!clock_ok())return;
+        auto& in=inputs_.at(id);
+        if(!in.config.enabled)return;
+        auto t=stamp(scan.header.stamp.sec,scan.header.stamp.nanosec);
+        auto handle=fusion_->source(id);
+        if(!t||*t>*last_clock_||!handle||scan.header.frame_id!=in.config.sensor_frame||
+           (in.admission_floor&&*t<=*in.admission_floor)||scan.ranges.empty()||
+           scan.ranges.size()>in.scan_max_beams){++bad_evidence_;return;}
+        odom::NumericSample s;s.source=*handle;s.stamp=*t;s.arrival_stamp=*last_clock_;
+        s.schema=odom::lidar_scan_schema;
+        s.value={scan.angle_min,scan.angle_increment,scan.range_min,scan.range_max};
+        s.value.insert(s.value.end(),scan.ranges.begin(),scan.ranges.end());
+        auto result=in.scan_processor->process(s);
+        if(!result||result->observation){++bad_evidence_;return;}
+        for(auto& q:result->evidence){
+            // Scan timestamps are acquisition evidence, not odometry admission sequence.
+            q.sequence.reset();fusion_->submit_evidence(q);
+        }
+    }
+#endif
     void subscribe(Input& in){
         auto qos=rclcpp::QoS(rclcpp::KeepLast(in.depth));
         if(in.reliable)qos.reliable();else qos.best_effort();
         const auto id=in.config.id;
+#ifdef WITH_LIDAR_EVIDENCE
+        if(in.scan_processor)in.quality_subscription=create_subscription<sensor_msgs::msg::LaserScan>(
+            in.scan_topic,qos,[this,id](sensor_msgs::msg::LaserScan::ConstSharedPtr m){receive_scan(id,*m);});
+#endif
         if(in.adapter=="odometry_twist")in.subscription=create_subscription<Odom>(in.topic,qos,[this,id](Odom::ConstSharedPtr m){
             receive(id,m->header.stamp,m->child_frame_id,twist(m->twist.twist),m->twist.covariance);});
         else if(in.adapter=="twist")in.subscription=create_subscription<geometry_msgs::msg::TwistWithCovarianceStamped>(in.topic,qos,[this,id](geometry_msgs::msg::TwistWithCovarianceStamped::ConstSharedPtr m){
@@ -322,6 +355,22 @@ public:
                     if(param(q+"has_maximum",false))schema.maximum=param(q+"maximum",0.);
                     health->schemas.push_back(std::move(schema));
                 }
+                in.scan_topic=param(prefix+"quality.scan_topic",std::string(""));
+                if(!in.scan_topic.empty()){
+#ifndef WITH_LIDAR_EVIDENCE
+                    throw std::runtime_error("LaserScan evidence component not installed");
+#else
+                    if(in.config.model!="lidar_twist_se2"||in.scan_topic==in.topic||
+                       !topics.insert(in.scan_topic).second)throw std::runtime_error("invalid scan evidence binding "+id);
+                    const auto age=param(prefix+"quality.scan_max_age_ns",int64_t(200000000));
+                    const auto beams=param(prefix+"quality.scan_max_beams",int64_t(8192));
+                    if(age<=0||beams<=0||beams>65536)throw std::runtime_error("invalid scan evidence bounds");
+                    in.scan_max_beams=static_cast<std::size_t>(beams);
+                    in.scan_processor=odom::make_lidar_evidence_processor({in.scan_max_beams,age});
+                    auto scan_schema=odom::lidar_evidence_schema(age);
+                    health->schemas.insert(health->schemas.end(),scan_schema.schemas.begin(),scan_schema.schemas.end());
+#endif
+                }
                 if(!health->schemas.empty()){if(!odom::valid_health_policy(*health))throw std::runtime_error("invalid health policy "+id);in.config.health_policy=health;}
                 in.indices=axes(in.adapter,in.config.model);
                 if(in.topic.empty()||!topics.insert(in.topic).second||!good_frame(in.config.sensor_frame)||in.config.reference_frame!=reference_||
@@ -400,10 +449,10 @@ public:
             if(global_enabled_){global_sub_=create_subscription<GlobalObservation>(global_topic_,10,[this](GlobalObservation::ConstSharedPtr m){receive_global(*m);});global_pub_->on_activate();}
             odom_pub_->on_activate();diag_pub_->on_activate();status_pub_->on_activate();active_=true;
             timer_=create_wall_timer(100ms,[this]{publish();});return CB::SUCCESS;
-        }catch(const std::exception& e){active_=false;timer_.reset();quality_sub_.reset();global_sub_.reset();for(auto& x:inputs_)x.second.subscription.reset();RCLCPP_ERROR(get_logger(),"%s",e.what());return CB::FAILURE;}
+        }catch(const std::exception& e){active_=false;timer_.reset();quality_sub_.reset();global_sub_.reset();for(auto& x:inputs_){x.second.subscription.reset();x.second.quality_subscription.reset();}RCLCPP_ERROR(get_logger(),"%s",e.what());return CB::FAILURE;}
     }
     CB on_deactivate(const rclcpp_lifecycle::State&)override{
-        active_=false;timer_.reset();for(auto& x:inputs_)x.second.subscription.reset();
+        active_=false;timer_.reset();quality_sub_.reset();global_sub_.reset();for(auto& x:inputs_){x.second.subscription.reset();x.second.quality_subscription.reset();}
         odom_pub_->on_deactivate();diag_pub_->on_deactivate();status_pub_->on_deactivate();if(global_pub_)global_pub_->on_deactivate();return CB::SUCCESS;
     }
     CB on_cleanup(const rclcpp_lifecycle::State&)override{clear();return CB::SUCCESS;}

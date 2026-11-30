@@ -8,6 +8,7 @@ from rclpy.node import Node
 from lifecycle_msgs.srv import ChangeState
 from lifecycle_msgs.msg import Transition
 from nav_msgs.msg import Odometry
+from sensor_msgs.msg import LaserScan
 from diagnostic_msgs.msg import DiagnosticArray
 from std_srvs.srv import Trigger, SetBool
 from odom_ros2.msg import QualityEvidence, EstimateStatus
@@ -36,9 +37,11 @@ def main():
         "-p","source.wheel.topic:=/wheel/test",
         "-p","source.wheel.sensor_frame:=base_link",
         "-p","source.missing.adapter:=odometry_twist",
-        "-p","source.missing.model:=wheel_planar_twist",
+        "-p","source.missing.model:=lidar_twist_se2",
         "-p","source.missing.topic:=/missing/test",
         "-p","source.missing.sensor_frame:=not_connected",
+        "-p","source.missing.quality.scan_topic:=/scan/test",
+        "-p","source.missing.quality.scan_max_beams:=8",
         "-p","source.wheel.quality.metrics:=[slip]",
         "-p","source.wheel.quality.slip.producer:=test",
         "-p","source.wheel.quality.slip.type:=scalar",
@@ -63,6 +66,7 @@ def main():
         node.create_subscription(DiagnosticArray,"/diagnostics",diag,10)
         wheel=node.create_publisher(Odometry,"/wheel/test",10)
         missing=node.create_publisher(Odometry,"/missing/test",10)
+        scans=node.create_publisher(LaserScan,"/scan/test",10)
         def transition(t):
             req=ChangeState.Request();req.transition.id=t
             assert call(node,life,req).success, f"transition {t} failed"
@@ -98,6 +102,16 @@ def main():
         q.timeline_epoch+=1;quality.publish(q)
         until(node,lambda:int(diags.get("odom_ros2/estimate",{}).get("adapter_evidence_rejected",0))>0)
         assert not odoms
+        until(node,lambda:scans.get_subscription_count()>0)
+        scan=LaserScan();scan.header.stamp=node.get_clock().now().to_msg()
+        scan.header.frame_id="not_connected";scan.angle_min=0.;scan.angle_increment=.1
+        scan.range_min=.1;scan.range_max=10.;scan.ranges=[1.,float("inf"),2.,0.]
+        scans.publish(scan)
+        until(node,lambda:int(diags.get("odom_ros2/source/missing",{}).get("evidence_accepted",0))==5)
+        assert int(diags["odom_ros2/source/missing"]["accepted"])==0 and not odoms
+        rejected=int(diags["odom_ros2/estimate"]["adapter_evidence_rejected"])
+        scan.header.stamp=node.get_clock().now().to_msg();scan.header.frame_id="wrong_frame";scans.publish(scan)
+        until(node,lambda:int(diags["odom_ros2/estimate"]["adapter_evidence_rejected"])>rejected)
         missing.publish(msg("not_connected"))
         until(node,lambda:int(diags.get("odom_ros2/source/missing",{}).get("rejected",0))>0)
         end=time.monotonic()+2.
@@ -142,7 +156,7 @@ def main():
         count=len(odoms)
         transition(Transition.TRANSITION_DEACTIVATE)
         wheel.publish(msg())
-        until(node,lambda:wheel.get_subscription_count()==0)
+        until(node,lambda:wheel.get_subscription_count()==0 and scans.get_subscription_count()==0 and quality.get_subscription_count()==0)
         assert len(odoms)==count
         assert call(node,reset,Trigger.Request()).success
         transition(Transition.TRANSITION_CLEANUP)
