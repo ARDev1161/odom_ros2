@@ -85,6 +85,8 @@ def main():
         assert not odoms
         until(node,lambda:len(states)>0 and quality.get_subscription_count()>0)
         state=states[-1]
+        assert "mherb.ekf" in diags["odom_ros2/estimate"]["available_backends"]
+        assert len(diags["odom_ros2/estimate"]["available_backends"].split(","))>=6
         assert not state.local_valid and state.has_planar_observability
         q=QualityEvidence();q.source_id="wheel";q.generation=state.source_generations[state.source_ids.index("wheel")]
         q.timeline_epoch=state.timeline_epoch;q.stamp=node.get_clock().now().to_msg()
