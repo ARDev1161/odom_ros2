@@ -8,7 +8,7 @@ from rclpy.node import Node
 from lifecycle_msgs.srv import ChangeState
 from lifecycle_msgs.msg import Transition
 from nav_msgs.msg import Odometry
-from sensor_msgs.msg import LaserScan
+from sensor_msgs.msg import LaserScan, Imu
 from diagnostic_msgs.msg import DiagnosticArray
 from std_srvs.srv import Trigger, SetBool
 from odom_ros2.msg import QualityEvidence, EstimateStatus
@@ -31,7 +31,7 @@ def main():
     rclpy.init()
     node=Node("odom_smoke")
     child=subprocess.Popen([str(Path(get_package_prefix("odom_ros2"))/"lib"/"odom_ros2"/"odom_node"),"--ros-args",
-        "-p","sources:=[wheel,missing]",
+        "-p","sources:=[wheel,missing,imu]",
         "-p","source.wheel.adapter:=odometry_twist",
         "-p","source.wheel.model:=wheel_planar_twist",
         "-p","source.wheel.topic:=/wheel/test",
@@ -42,6 +42,12 @@ def main():
         "-p","source.missing.sensor_frame:=not_connected",
         "-p","source.missing.quality.scan_topic:=/scan/test",
         "-p","source.missing.quality.scan_max_beams:=8",
+        "-p","source.imu.adapter:=imu_gyro",
+        "-p","source.imu.model:=gyro_z",
+        "-p","source.imu.topic:=/imu/test",
+        "-p","source.imu.sensor_frame:=base_link",
+        "-p","source.imu.quality.imu_numeric:=true",
+        "-p","source.imu.quality.imu_max_gap_ns:=2000000000",
         "-p","source.wheel.quality.metrics:=[slip]",
         "-p","source.wheel.quality.slip.producer:=test",
         "-p","source.wheel.quality.slip.type:=scalar",
@@ -67,6 +73,8 @@ def main():
         wheel=node.create_publisher(Odometry,"/wheel/test",10)
         missing=node.create_publisher(Odometry,"/missing/test",10)
         scans=node.create_publisher(LaserScan,"/scan/test",10)
+        imu=node.create_publisher(Imu,"/imu/test",10)
+        reset_imu=node.create_client(Trigger,"/odom/sources/imu/reset")
         def transition(t):
             req=ChangeState.Request();req.transition.id=t
             assert call(node,life,req).success, f"transition {t} failed"
@@ -112,6 +120,22 @@ def main():
         rejected=int(diags["odom_ros2/estimate"]["adapter_evidence_rejected"])
         scan.header.stamp=node.get_clock().now().to_msg();scan.header.frame_id="wrong_frame";scans.publish(scan)
         until(node,lambda:int(diags["odom_ros2/estimate"]["adapter_evidence_rejected"])>rejected)
+        until(node,lambda:imu.get_subscription_count()>0)
+        sample=Imu();sample.header.frame_id="base_link";sample.linear_acceleration.z=9.81
+        # Unknown covariance still permits objective statistics but no motion update.
+        for n in range(4):
+            sample.header.stamp=node.get_clock().now().to_msg()
+            sample.angular_velocity.z=.01*n;imu.publish(sample)
+            expected=2*(n+1)+(2 if n==3 else 0)
+            until(node,lambda:int(diags.get("odom_ros2/source/imu",{}).get("evidence_accepted",0))==expected)
+        assert int(diags["odom_ros2/source/imu"]["accepted"])==0 and not odoms
+        old_generation=diags["odom_ros2/source/imu"]["generation"]
+        assert call(node,reset_imu,Trigger.Request()).success
+        until(node,lambda:diags["odom_ros2/source/imu"]["generation"]!=old_generation)
+        initial=int(diags["odom_ros2/source/imu"]["evidence_accepted"])
+        sample.header.stamp=node.get_clock().now().to_msg();imu.publish(sample)
+        until(node,lambda:int(diags["odom_ros2/source/imu"]["evidence_accepted"])==initial+2)
+        assert not odoms
         missing.publish(msg("not_connected"))
         until(node,lambda:int(diags.get("odom_ros2/source/missing",{}).get("rejected",0))>0)
         end=time.monotonic()+2.
@@ -156,7 +180,7 @@ def main():
         count=len(odoms)
         transition(Transition.TRANSITION_DEACTIVATE)
         wheel.publish(msg())
-        until(node,lambda:wheel.get_subscription_count()==0 and scans.get_subscription_count()==0 and quality.get_subscription_count()==0)
+        until(node,lambda:wheel.get_subscription_count()==0 and scans.get_subscription_count()==0 and imu.get_subscription_count()==0 and quality.get_subscription_count()==0)
         assert len(odoms)==count
         assert call(node,reset,Trigger.Request()).success
         transition(Transition.TRANSITION_CLEANUP)
