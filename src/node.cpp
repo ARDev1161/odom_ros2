@@ -13,6 +13,9 @@
 #include <geometry_msgs/msg/twist_with_covariance_stamped.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <sensor_msgs/msg/imu.hpp>
+#ifdef WITH_IMU_EVIDENCE
+#include <odom/processors/imu_evidence.hpp>
+#endif
 #ifdef WITH_LIDAR_EVIDENCE
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <odom/processors/lidar_evidence.hpp>
@@ -60,6 +63,13 @@ struct Input {
     std::string scan_topic;
     std::unique_ptr<odom::ISourceProcessor> scan_processor;
     std::size_t scan_max_beams{};
+    std::unique_ptr<odom::ISourceProcessor> imu_processor;
+    std::uint64_t imu_sequence{};
+    void reset_processors(){
+        if(scan_processor)scan_processor->reset();
+        if(imu_processor)imu_processor->reset();
+        imu_sequence=0;
+    }
 };
 class Node final:public rclcpp_lifecycle::LifecycleNode {
     using Odom=nav_msgs::msg::Odometry;
@@ -153,6 +163,30 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
         }
     }
 #endif
+#ifdef WITH_IMU_EVIDENCE
+    void receive_imu_evidence(const std::string& id,const sensor_msgs::msg::Imu& imu){
+        if(!active_||!fusion_||!clock_ok())return;
+        auto& in=inputs_.at(id);
+        if(!in.config.enabled||!in.imu_processor)return;
+        const auto t=stamp(imu.header.stamp.sec,imu.header.stamp.nanosec);
+        const auto handle=fusion_->source(id);
+        if(!t||*t>*last_clock_||!handle||imu.header.frame_id!=in.config.sensor_frame||
+           (in.admission_floor&&*t<=*in.admission_floor)||
+           imu.angular_velocity_covariance[0]==-1||imu.linear_acceleration_covariance[0]==-1||
+           in.imu_sequence==std::numeric_limits<std::uint64_t>::max()){++bad_evidence_;return;}
+        odom::NumericSample s;s.source=*handle;s.stamp=*t;s.arrival_stamp=*last_clock_;
+        s.sequence=in.imu_sequence+1;s.schema=odom::imu_sample_schema;
+        s.value={imu.angular_velocity.x,imu.angular_velocity.y,imu.angular_velocity.z,
+                 imu.linear_acceleration.x,imu.linear_acceleration.y,imu.linear_acceleration.z};
+        auto result=in.imu_processor->process(s);
+        if(!result||result->observation){++bad_evidence_;return;}
+        in.imu_sequence=s.sequence;
+        for(auto& q:result->evidence){
+            // Raw sample sequence is not an admitted physical observation identity.
+            q.sequence.reset();fusion_->submit_evidence(q);
+        }
+    }
+#endif
     void subscribe(Input& in){
         auto qos=rclcpp::QoS(rclcpp::KeepLast(in.depth));
         if(in.reliable)qos.reliable();else qos.best_effort();
@@ -166,6 +200,9 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
         else if(in.adapter=="twist")in.subscription=create_subscription<geometry_msgs::msg::TwistWithCovarianceStamped>(in.topic,qos,[this,id](geometry_msgs::msg::TwistWithCovarianceStamped::ConstSharedPtr m){
             receive(id,m->header.stamp,m->header.frame_id,twist(m->twist.twist),m->twist.covariance);});
         else if(in.adapter=="imu_gyro")in.subscription=create_subscription<sensor_msgs::msg::Imu>(in.topic,qos,[this,id](sensor_msgs::msg::Imu::ConstSharedPtr m){
+#ifdef WITH_IMU_EVIDENCE
+            receive_imu_evidence(id,*m);
+#endif
             receive(id,m->header.stamp,m->header.frame_id,std::array<double,3>{m->angular_velocity.x,m->angular_velocity.y,m->angular_velocity.z},m->angular_velocity_covariance);});
         else if(in.adapter=="pose_position")in.subscription=create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(in.topic,qos,[this,id](geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr m){
             const auto& p=m->pose.pose.position;
@@ -371,6 +408,31 @@ public:
                     health->schemas.insert(health->schemas.end(),scan_schema.schemas.begin(),scan_schema.schemas.end());
 #endif
                 }
+                if(param(prefix+"quality.imu_numeric",false)){
+#ifndef WITH_IMU_EVIDENCE
+                    throw std::runtime_error("IMU evidence component not installed");
+#else
+                    if(in.adapter!="imu_gyro")throw std::runtime_error("IMU evidence requires imu_gyro adapter");
+                    odom::ImuEvidenceOptions o;
+                    auto window=param(prefix+"quality.imu_window_samples",int64_t(32));
+                    auto minimum=param(prefix+"quality.imu_min_samples",int64_t(4));
+                    if(window<2||window>512||minimum<2||minimum>window)throw std::runtime_error("invalid IMU window");
+                    o.window_samples=static_cast<std::size_t>(window);o.min_samples=static_cast<std::size_t>(minimum);
+                    o.max_gap_ns=param(prefix+"quality.imu_max_gap_ns",int64_t(100000000));
+                    o.max_age_ns=param(prefix+"quality.imu_max_age_ns",int64_t(100000000));
+                    auto scale=[&](const std::string& name)->std::optional<double>{
+                        const auto v=param(prefix+"quality."+name,0.);
+                        if(!std::isfinite(v)||v<0.)throw std::runtime_error("invalid IMU full scale");
+                        if(v==0.)return {};return v;
+                    };
+                    o.gyro_full_scale_rad_s=scale("imu_gyro_full_scale_rad_s");
+                    o.accel_full_scale_m_s2=scale("imu_accel_full_scale_m_s2");
+                    o.saturation_fraction=param(prefix+"quality.imu_saturation_fraction",.98);
+                    in.imu_processor=odom::make_imu_evidence_processor(o);
+                    auto schema=odom::imu_evidence_schema(o.max_age_ns);
+                    health->schemas.insert(health->schemas.end(),schema.schemas.begin(),schema.schemas.end());
+#endif
+                }
                 if(!health->schemas.empty()){if(!odom::valid_health_policy(*health))throw std::runtime_error("invalid health policy "+id);in.config.health_policy=health;}
                 in.indices=axes(in.adapter,in.config.model);
                 if(in.topic.empty()||!topics.insert(in.topic).second||!good_frame(in.config.sensor_frame)||in.config.reference_frame!=reference_||
@@ -404,7 +466,7 @@ public:
             reset_=create_service<std_srvs::srv::Trigger>("~/reset_timeline",[this](const std_srvs::srv::Trigger::Request::SharedPtr,std_srvs::srv::Trigger::Response::SharedPtr r){
                 if(active_){r->success=false;r->message="deactivate first";return;}
                 r->success=fusion_->reset_timeline(odom::ResetMode::reset_local_origin)==odom::Status::ok;
-                if(r->success){clock_fault_=false;last_clock_.reset();last_published_.reset();last_global_published_.reset();for(auto& x:inputs_){x.second.sequence=0;x.second.admission_floor.reset();}}
+                if(r->success){clock_fault_=false;last_clock_.reset();last_published_.reset();last_global_published_.reset();for(auto& x:inputs_){x.second.sequence=0;x.second.reset_processors();x.second.admission_floor.reset();}}
                 r->message=r->success?"reset":"reset rejected";});
             if(global_enabled_)global_reset_=create_service<std_srvs::srv::Trigger>("~/reset_global_alignment",[this](const std_srvs::srv::Trigger::Request::SharedPtr,std_srvs::srv::Trigger::Response::SharedPtr r){
                 const auto s=fusion_->reset_global_alignment();r->success=s==odom::Status::ok;r->message=std::to_string(static_cast<int>(s));});
@@ -416,14 +478,14 @@ public:
                         if(q->data==in.config.enabled){r->success=true;r->message="unchanged";return;}
                         if(!clock_ok()){r->message="clock reset required";return;}
                         const auto s=fusion_->set_enabled(id,q->data);r->success=s==odom::Status::ok;
-                        if(r->success){in.config.enabled=q->data;in.sequence=0;in.admission_floor=*last_clock_;}
+                        if(r->success){in.config.enabled=q->data;in.sequence=0;in.reset_processors();in.admission_floor=*last_clock_;}
                         r->message=std::to_string(static_cast<int>(s));
                     }));
                 source_services_.push_back(create_service<std_srvs::srv::Trigger>("~/sources/"+id+"/reset",
                     [this,id](const std_srvs::srv::Trigger::Request::SharedPtr,std_srvs::srv::Trigger::Response::SharedPtr r){
                         if(!clock_ok()){r->message="clock reset required";return;}
                         const auto s=fusion_->reset_source(id);r->success=s==odom::Status::ok;
-                        if(r->success){auto& in=inputs_.at(id);in.sequence=0;in.admission_floor=*last_clock_;}
+                        if(r->success){auto& in=inputs_.at(id);in.sequence=0;in.reset_processors();in.admission_floor=*last_clock_;}
                         r->message=std::to_string(static_cast<int>(s));
                     }));
             }
