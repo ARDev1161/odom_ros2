@@ -39,6 +39,7 @@
 #include <set>
 #include <stdexcept>
 #include <algorithm>
+#include <type_traits>
 using namespace std::chrono_literals;
 namespace odom_ros2 {
 using CB=rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn;
@@ -128,6 +129,59 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
     template<class T>T param(const std::string& name,T fallback){
         if(!has_parameter(name))declare_parameter<T>(name,fallback);
         return get_parameter(name).get_value<T>();
+    }
+    unsigned positive_count(const std::string& name,int64_t fallback){
+        const auto count=param(name,fallback);
+        if(count<1||count>10000)throw std::runtime_error("invalid policy count "+name);
+        return static_cast<unsigned>(count);
+    }
+    odom::NoiseThresholds thresholds(const std::string& name,bool higher_is_worse){
+        const auto values=param(name,std::vector<double>{});
+        if(values.size()!=2)throw std::runtime_error("explicit good,bad thresholds required "+name);
+        return {values[0],values[1],higher_is_worse};
+    }
+    void configure_policies(Input& in,const std::string& prefix){
+        const auto p=prefix+"adaptive_noise.";
+        if(param(p+"enabled",false)){
+            auto policy=std::make_shared<odom::AdaptiveNoisePolicy>();
+            policy->max_scale=param(p+"max_scale",16.);
+            policy->increase_factor=param(p+"increase_factor",2.);
+            policy->decrease_factor=param(p+"decrease_factor",2.);
+            policy->bad_after=positive_count(p+"bad_after",2);
+            policy->good_after=positive_count(p+"good_after",3);
+            const auto metric=param(p+"intrinsic.metric",std::string(""));
+            if(!metric.empty())policy->intrinsic=odom::IntrinsicNoiseRule{
+                metric,thresholds(p+"intrinsic.thresholds",param(p+"intrinsic.higher_is_worse",true)),
+                param(p+"intrinsic.not_accounted_in_covariance",false)};
+            if(param(p+"baseline_nis.enabled",false))
+                policy->baseline_nis=thresholds(p+"baseline_nis.thresholds",true);
+            in.config.adaptive_noise=policy;
+            if(!odom::valid_adaptive_noise(in.config))throw std::runtime_error("invalid adaptive noise policy "+in.config.id);
+        }
+        const auto c=prefix+"cross_validation.";
+        if(param(c+"enabled",false)){
+            auto policy=std::make_shared<odom::CrossValidationPolicy>();
+            policy->peers=param(c+"peers",std::vector<std::string>{});
+            using C=odom::ObservationComponent;
+            const std::map<std::string,C> components={{"velocity_x",C::velocity_x},{"velocity_y",C::velocity_y},
+                {"velocity_z",C::velocity_z},{"angular_x",C::angular_x},{"angular_y",C::angular_y},
+                {"angular_z",C::angular_z},{"heading",C::heading},{"position_x",C::position_x},{"position_y",C::position_y}};
+            for(const auto& name:param(c+"components",std::vector<std::string>{})){
+                auto i=components.find(name);if(i==components.end())throw std::runtime_error("unknown cross-validation component "+name);
+                policy->components.push_back(i->second);
+            }
+            const auto limits=thresholds(c+"nis_thresholds",true);
+            policy->agreement_nis=limits.good;policy->disagreement_nis=limits.bad;
+            policy->minimum_peer_trust=param(c+"minimum_peer_trust",.7);
+            policy->minimum_trust=param(c+"minimum_trust",.1);
+            policy->decrease_factor=param(c+"decrease_factor",.5);
+            policy->recovery_step=param(c+"recovery_step",.1);
+            policy->bad_after=positive_count(c+"bad_after",2);
+            policy->good_after=positive_count(c+"good_after",3);
+            in.config.cross_validation=policy;
+            if(!odom::valid_cross_validation(in.config))throw std::runtime_error("invalid cross-validation policy "+in.config.id);
+        }
+        in.config.report_uncertainty=param(prefix+"report_uncertainty",false);
     }
     static bool good_frame(const std::string& x){return !x.empty()&&x.front()!='/'&&x.find(' ')==std::string::npos;}
     static std::array<double,6> twist(const geometry_msgs::msg::Twist& t){
@@ -438,7 +492,28 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
             typed.source_ids.push_back(d.source.id);typed.source_generations.push_back(d.source.generation);
             key(x,"evidence_accepted",std::to_string(d.evidence_accepted));key(x,"evidence_rejected",std::to_string(d.evidence_rejected));
             key(x,"last_evidence_status",std::to_string(static_cast<int>(d.last_evidence_status)));
-            for(const auto& q:fusion_->evidence_at(d.source.id,now.nanoseconds()))key(x,"evidence."+q.metric,std::to_string(static_cast<int>(q.state)));
+            for(const auto& q:fusion_->evidence_at(d.source.id,now.nanoseconds())){
+                const auto prefix="evidence."+q.metric;
+                key(x,prefix,std::to_string(static_cast<int>(q.state)));
+                if(q.evidence){
+                    key(x,prefix+".stamp_ns",std::to_string(q.evidence->stamp));
+                    key(x,prefix+".unit",q.evidence->unit);
+                    key(x,prefix+".value",std::visit([](const auto& value)->std::string{
+                        using T=std::decay_t<decltype(value)>;
+                        if constexpr(std::is_same_v<T,std::string>)return value;
+                        else if constexpr(std::is_same_v<T,bool>)return value?"true":"false";
+                        else return std::to_string(value);
+                    },q.evidence->value));
+                }
+            }
+            key(x,"configured_noise",std::to_string(d.configured_noise_scale));
+            key(x,"applied_noise",std::to_string(d.last_applied_noise_scale));
+            key(x,"noise_signal",std::to_string(static_cast<int>(d.noise_signal)));
+            key(x,"health",std::to_string(static_cast<int>(d.health)));
+            key(x,"cross_state",std::to_string(static_cast<int>(d.cross_state)));
+            std::string peers;for(const auto& p:d.cross_peers){if(!peers.empty())peers+=",";peers+=p;}
+            key(x,"cross_peers",peers);
+            if(d.last_baseline_innovation.statistics)key(x,"baseline_nis",std::to_string(d.last_baseline_innovation.statistics->nis));
             key(x,"freshness",std::to_string(static_cast<int>(d.freshness)));key(x,"trust",std::to_string(d.trust));key(x,"adaptive_noise",std::to_string(d.adaptive_noise_scale));
             if(d.last_innovation.statistics)key(x,"nis",std::to_string(d.last_innovation.statistics->nis));msg.status.push_back(x);
         }
@@ -515,7 +590,7 @@ public:
                 in.override_cov=param(prefix+"covariance_override",std::vector<double>{});
                 auto health=std::make_shared<odom::SourceHealthPolicy>();
                 for(const auto& metric:param(prefix+"quality.metrics",std::vector<std::string>{})){
-                    if(metric.empty()||metric.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")!=std::string::npos)throw std::runtime_error("invalid quality metric");
+                    if(metric.empty()||metric.front()=='.'||metric.back()=='.'||metric.find("..")!=std::string::npos||metric.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.")!=std::string::npos)throw std::runtime_error("invalid quality metric");
                     const auto q=prefix+"quality."+metric+".";
                     odom::EvidenceSchema schema;schema.metric=metric;schema.producer=param(q+"producer",std::string(""));
                     schema.unit=param(q+"unit",std::string("1"));schema.max_age_ns=param(q+"max_age_ns",int64_t(1000000000));
@@ -636,16 +711,42 @@ public:
                     if(in.adapter=="imu_ahrs"&&param(prefix+"orientation_reference_frame",std::string(""))!=reference_)
                         throw std::runtime_error("AHRS reference must be explicitly aligned with odom "+id);
                 }
+                configure_policies(in,prefix);
                 in.indices=axes(in.adapter,in.config.model);
                 if(in.topic.empty()||!topics.insert(in.topic).second||!good_frame(in.config.sensor_frame)||in.config.reference_frame!=reference_||
                     ns<=0||depth<=0||depth>1000||(in.indices.empty()&&!in.gnss_processor&&!in.encoder_processor&&in.adapter!="relative_pose")||(!in.override_cov.empty()&&!covariance_valid(in.override_cov,in.indices.size())))throw std::runtime_error("invalid source "+id);
                 in.depth=static_cast<int>(depth);configs.push_back(in.config);inputs_.emplace(id,std::move(in));
+            }
+            // Validate the declared comparison components against actual backend descriptors.
+            for(const auto& config:configs)if(config.cross_validation){
+                const auto& p=*config.cross_validation;
+                auto comparable=[&](const odom::SourceConfig& source){
+                    const auto d=backend->descriptor(source);
+                    return d&&d->direct_component_payload&&!d->pseudo_observation&&
+                        d->time==odom::ObservationTime::instantaneous&&d->payload_dimension==d->residual_dimension&&
+                        std::all_of(p.components.begin(),p.components.end(),[&](auto c){
+                            return std::count(d->components.begin(),d->components.end(),c)==1;});
+                };
+                if(!comparable(config))throw std::runtime_error("incompatible cross-validation source "+config.id);
+                for(const auto& peer:p.peers){
+                    auto i=std::find_if(configs.begin(),configs.end(),[&](const auto& s){return s.id==peer;});
+                    if(i==configs.end()||!comparable(*i))throw std::runtime_error("incompatible cross-validation peer "+peer);
+                }
             }
             buffer_=std::make_shared<tf2_ros::Buffer>(get_clock());
             listener_=std::make_unique<tf2_ros::TransformListener>(*buffer_);
             auto tf=std::make_shared<TF>(buffer_,get_clock()->get_clock_type());
             auto f=std::make_unique<odom::Fusion>(base_,std::move(backend),tf);
             if(f->configure_sources(configs)!=odom::Status::ok)throw std::runtime_error("unsupported source configuration");
+            for(const auto& config:configs)if(config.cross_validation){
+                const auto& peers=config.cross_validation->peers;
+                for(std::size_t i=0;i<peers.size();++i){
+                    if(f->relation(config.id,peers[i])!=odom::ProvenanceRelation::declared_independent)
+                        throw std::runtime_error("cross-validation requires declared independent source "+peers[i]);
+                    for(std::size_t j=0;j<i;++j)if(f->relation(peers[i],peers[j])!=odom::ProvenanceRelation::declared_independent)
+                        throw std::runtime_error("cross-validation peers are not declared independent");
+                }
+            }
             if(f->configure_temporal(temporal)!=odom::Status::ok)throw std::runtime_error("unsupported temporal configuration");
             if(global_enabled_){
 #ifndef WITH_MHERB
