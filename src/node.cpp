@@ -13,6 +13,10 @@
 #include <geometry_msgs/msg/twist_with_covariance_stamped.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <sensor_msgs/msg/imu.hpp>
+#ifdef WITH_ENCODER
+#include <sensor_msgs/msg/joint_state.hpp>
+#include <odom/processors/encoder.hpp>
+#endif
 #ifdef WITH_GNSS
 #include <sensor_msgs/msg/nav_sat_fix.hpp>
 #include <odom/processors/gnss.hpp>
@@ -69,11 +73,16 @@ struct Input {
     std::size_t scan_max_beams{};
     std::unique_ptr<odom::ISourceProcessor> imu_processor;
     std::uint64_t imu_sequence{};
-    std::unique_ptr<odom::ISourceProcessor> gnss_processor;
+    std::unique_ptr<odom::ISourceProcessor> gnss_processor,encoder_processor;
+    std::vector<std::string> joints;
+    std::vector<double> joint_covariance;
+    std::uint64_t joint_sequence{};
     void reset_processors(){
         if(scan_processor)scan_processor->reset();
         if(imu_processor)imu_processor->reset();
         if(gnss_processor)gnss_processor->reset();
+        if(encoder_processor)encoder_processor->reset();
+        joint_sequence=0;
         imu_sequence=0;
     }
 };
@@ -219,6 +228,40 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
         if(result->observation){in.sequence=s.sequence;fusion_->submit(*result->observation);}
     }
 #endif
+#ifdef WITH_ENCODER
+    void receive_joints(const std::string& id,const sensor_msgs::msg::JointState& msg){
+        if(!active_||!fusion_||!clock_ok())return;
+        auto& in=inputs_.at(id);
+        if(!in.config.enabled)return;
+        auto t=stamp(msg.header.stamp.sec,msg.header.stamp.nanosec);
+        auto handle=fusion_->source(id);
+        const auto& values=in.adapter=="joint_velocity"?msg.velocity:msg.position;
+        if(!t||*t>*last_clock_||!handle||(!msg.header.frame_id.empty()&&msg.header.frame_id!=in.config.sensor_frame)||
+           (in.admission_floor&&*t<=*in.admission_floor)||msg.name.empty()||msg.name.size()>256||
+           values.size()!=msg.name.size()||in.joint_sequence==std::numeric_limits<std::uint64_t>::max()){
+            ++in.bad;return;
+        }
+        std::set<std::string> names(msg.name.begin(),msg.name.end());
+        if(names.size()!=msg.name.size()){++in.bad;return;}
+        odom::NumericSample s;s.source=*handle;s.stamp=*t;s.arrival_stamp=*last_clock_;
+        s.sequence=in.joint_sequence+1;
+        s.schema=in.adapter=="joint_velocity"?odom::wheel_rate_schema:odom::wheel_angle_schema;
+        s.covariance=in.joint_covariance;
+        for(const auto& joint:in.joints){
+            auto it=std::find(msg.name.begin(),msg.name.end(),joint);
+            if(it==msg.name.end()){++in.bad;return;}
+            s.value.push_back(values[static_cast<std::size_t>(it-msg.name.begin())]);
+        }
+        auto result=in.encoder_processor->process(s);
+        if(!result){++in.bad;return;}
+        in.joint_sequence=s.sequence;
+        for(auto& q:result->evidence){
+            if(!result->observation)q.sequence.reset();
+            fusion_->submit_evidence(q);
+        }
+        if(result->observation){in.sequence=s.sequence;fusion_->submit(*result->observation);}
+    }
+#endif
     void subscribe(Input& in){
         auto qos=rclcpp::QoS(rclcpp::KeepLast(in.depth));
         if(in.reliable)qos.reliable();else qos.best_effort();
@@ -231,6 +274,13 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
         if(in.gnss_processor){
             in.subscription=create_subscription<sensor_msgs::msg::NavSatFix>(in.topic,qos,
                 [this,id](sensor_msgs::msg::NavSatFix::ConstSharedPtr m){receive_gnss(id,*m);});
+            return;
+        }
+#endif
+#ifdef WITH_ENCODER
+        if(in.encoder_processor){
+            in.subscription=create_subscription<sensor_msgs::msg::JointState>(in.topic,qos,
+                [this,id](sensor_msgs::msg::JointState::ConstSharedPtr m){receive_joints(id,*m);});
             return;
         }
 #endif
@@ -490,10 +540,39 @@ public:
                     health->schemas.insert(health->schemas.end(),schema.schemas.begin(),schema.schemas.end());
 #endif
                 }
+                if(in.adapter=="joint_velocity"||in.adapter=="joint_position"){
+#ifndef WITH_ENCODER
+                    throw std::runtime_error("encoder processor component not installed");
+#else
+                    in.joints=param(prefix+"encoder.joints",std::vector<std::string>{});
+                    auto radius=param(prefix+"encoder.radius_m",std::vector<double>{});
+                    in.joint_covariance=param(prefix+"encoder.covariance",std::vector<double>{});
+                    const auto n=in.joints.size();
+                    if((n!=1&&n!=2)||radius.size()!=n||std::set<std::string>(in.joints.begin(),in.joints.end()).size()!=n||
+                       std::any_of(in.joints.begin(),in.joints.end(),[](const auto& name){return name.empty()||name.size()>128;})||
+                       (n==1?in.config.model!="wheel_linear_speed":in.config.model!="wheel_twist")||
+                       !in.override_cov.empty()||!covariance_valid(in.joint_covariance,n))
+                        throw std::runtime_error("encoder requires named joints, calibrated raw covariance and wheel geometry");
+                    odom::EncoderOptions o;o.wheels=n;
+                    std::copy(radius.begin(),radius.end(),o.radius_m.begin());
+                    o.track_m=param(prefix+"encoder.track_m",n==1?1.:0.);
+                    o.max_wheel_rad_s=param(prefix+"encoder.max_wheel_rad_s",0.);
+                    o.max_interval_ns=param(prefix+"encoder.max_interval_ns",int64_t(100000000));
+                    o.evidence_age_ns=param(prefix+"encoder.evidence_age_ns",int64_t(200000000));
+                    o.angle_period_rad=param(prefix+"encoder.angle_period_rad",0.);
+                    o.approximate_interval_rate=param(prefix+"encoder.approximate_interval_rate",false);
+                    o.interval_rate_variance=param(prefix+"encoder.interval_rate_variance",0.);
+                    if(in.adapter=="joint_velocity"&&o.approximate_interval_rate)
+                        throw std::runtime_error("interval approximation only applies to positions");
+                    in.encoder_processor=odom::make_encoder_processor(o);
+                    auto schema=odom::encoder_evidence_schema(o.evidence_age_ns);
+                    health->schemas.insert(health->schemas.end(),schema.schemas.begin(),schema.schemas.end());
+#endif
+                }
                 if(!health->schemas.empty()){if(!odom::valid_health_policy(*health))throw std::runtime_error("invalid health policy "+id);in.config.health_policy=health;}
                 in.indices=axes(in.adapter,in.config.model);
                 if(in.topic.empty()||!topics.insert(in.topic).second||!good_frame(in.config.sensor_frame)||in.config.reference_frame!=reference_||
-                    ns<=0||depth<=0||depth>1000||(in.indices.empty()&&!in.gnss_processor)||(!in.override_cov.empty()&&!covariance_valid(in.override_cov,in.indices.size())))throw std::runtime_error("invalid source "+id);
+                    ns<=0||depth<=0||depth>1000||(in.indices.empty()&&!in.gnss_processor&&!in.encoder_processor)||(!in.override_cov.empty()&&!covariance_valid(in.override_cov,in.indices.size())))throw std::runtime_error("invalid source "+id);
                 in.depth=static_cast<int>(depth);configs.push_back(in.config);inputs_.emplace(id,std::move(in));
             }
             buffer_=std::make_shared<tf2_ros::Buffer>(get_clock());
