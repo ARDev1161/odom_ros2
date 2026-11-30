@@ -1,5 +1,7 @@
 """No-hardware ROS 2 graph smoke, run after sourcing the installed workspace."""
 import subprocess
+from pathlib import Path
+from ament_index_python.packages import get_package_prefix
 import time
 import rclpy
 from rclpy.node import Node
@@ -27,7 +29,7 @@ def call(node, client, req):
 def main():
     rclpy.init()
     node=Node("odom_smoke")
-    child=subprocess.Popen(["ros2","run","odom_ros2","odom_node","--ros-args",
+    child=subprocess.Popen([str(Path(get_package_prefix("odom_ros2"))/"lib"/"odom_ros2"/"odom_node"),"--ros-args",
         "-p","sources:=[wheel,missing]",
         "-p","source.wheel.adapter:=odometry_twist",
         "-p","source.wheel.model:=wheel_planar_twist",

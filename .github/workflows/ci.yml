@@ -58,5 +58,5 @@ jobs:
           colcon test --paths . --event-handlers console_direct+
           colcon test-result --verbose
           source install/setup.bash
-          python3 test/smoke.py
-          python3 test/bag_replay.py
+          ROS_DOMAIN_ID=71 python3 test/smoke.py
+          ROS_DOMAIN_ID=72 python3 test/bag_replay.py

@@ -20,6 +20,8 @@ from odom_ros2.msg import EstimateStatus, GlobalObservation
 from geometry_msgs.msg import PoseWithCovarianceStamped
 import rosbag2_py
 from smoke import until, call
+from pathlib import Path
+from ament_index_python.packages import get_package_prefix
 
 NS=10**9
 
@@ -53,7 +55,7 @@ def main():
                rosbag2_py.ConverterOptions("cdr","cdr"))
         rclpy.init()
         node=Node("odom_bag_fixture")
-        child=subprocess.Popen(["ros2","run","odom_ros2","odom_node","--ros-args",
+        child=subprocess.Popen([str(Path(get_package_prefix("odom_ros2"))/"lib"/"odom_ros2"/"odom_node"),"--ros-args",
             "-p","use_sim_time:=true","-p","publish.local_tf:=true",
             "-p","global.enabled:=true","-p","publish.global_tf:=true","-p","global.stream:=fixture_map",
             "-p","sources:=[wheel]","-p","source.wheel.adapter:=odometry_twist",
@@ -86,7 +88,10 @@ def main():
                 static.publish(TFMessage(transforms=[t]))
             transition(Transition.TRANSITION_CONFIGURE)
             transition(Transition.TRANSITION_ACTIVATE)
-            until(node,lambda:wheel.get_subscription_count()>0 and clock.get_subscription_count()>0 and static.get_subscription_count()>0 and global_in.get_subscription_count()>0)
+            try:
+                until(node,lambda:wheel.get_subscription_count()>0 and clock.get_subscription_count()>0 and static.get_subscription_count()>0 and global_in.get_subscription_count()>0)
+            except RuntimeError as exc:
+                raise RuntimeError(f'Discovery: wheel={wheel.get_subscription_count()} clock={clock.get_subscription_count()} static={static.get_subscription_count()} child={child.poll()}') from exc
             tick(10*NS)
             mount()
             # Let the independent TF listener consume the durable static transform.
