@@ -1,0 +1,30 @@
+name: M11 Gazebo headless feasibility
+on:
+  push:
+    branches: [experiment/m11-gazebo-headless]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sensor-probe:
+    runs-on: ubuntu-24.04
+    container: ros:jazzy-ros-base
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ROS Jazzy Gazebo Harmonic and Mesa
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ros-jazzy-ros-gz libgl1-mesa-dri libegl-mesa0 mesa-utils xvfb
+      - name: Actual headless sensor streams through ros_gz
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          bash experiments/m11/headless_probe.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: headless-probe
+          path: probe-output/

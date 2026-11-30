@@ -1,0 +1,2 @@
+# M11 feasibility experiment only
+Actual Gazebo Harmonic server on standard GitHub hosted runner, software rendering, ROS bridge. This is not a robot model or estimator acceptance; keep outside dev until the separate benchmark repository is approved. Success requires advancing real clock, nonempty GPU LiDAR with a visible obstacle, nonuniform image and IMU. No ground truth fed into estimator. Next: actual four robot/world manifests.
