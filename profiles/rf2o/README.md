@@ -22,3 +22,5 @@ RF2O-only relative observations do not guarantee full local validity: other
 independent motion constraints can be necessary. No real calibration supplied;
 test fixtures are not deployment parameters. Producer epoch must be updated
 and wrapper source reset on producer restart. Sequences remain monotonic under the same producer epoch, even across generation and timeline resets.
+
+Native graph requires libodom with exact future interval start-key support (core fix 991e3fbadbd857eef76be53b9b1ef59a40b19656 or an accepted descendant). Missing past start keys still reject; future disjoint pairs are connected by motion factors, not artificial scan overlap.
