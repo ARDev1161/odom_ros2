@@ -10,6 +10,8 @@ inline std::optional<odom::Stamp> stamp(int32_t sec,uint32_t ns,bool allow_zero=
 }
 inline std::vector<int> axes(const std::string& adapter,const std::string& model){
     if(adapter=="odometry_twist"||adapter=="twist"){
+        if(model=="wheel_linear_speed")return {0};
+        if(model=="flow_xy"||model=="floor_flow_xy")return {0,1};
         if(model=="wheel_twist")return {0,5};
         if(model=="wheel_planar_twist"||model=="metric_twist_se2"||model=="camera_twist_se2"||model=="vio_twist_se2"||model=="lidar_twist_se2")return {0,1,5};
     }
@@ -18,7 +20,16 @@ inline std::vector<int> axes(const std::string& adapter,const std::string& model
         if(model=="gyro_xyz")return {0,1,2};
     }
     if(adapter=="pose_position"&&model=="absolute_position_xy")return {0,1};
+    if(adapter=="pose_heading"&&model=="ahrs_yaw")return {5};
+    if(adapter=="imu_ahrs"&&model=="ahrs_yaw")return {2};
     return {};
+}
+// Strict planar quaternion: the yaw covariance must already describe this
+// heading coordinate. Do not silently project a tilted 3D orientation.
+inline std::optional<double> planar_heading(double x,double y,double z,double w){
+    if(!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(z)||!std::isfinite(w)||
+       std::abs(x)>1e-6||std::abs(y)>1e-6||std::abs(x*x+y*y+z*z+w*w-1.)>1e-6)return {};
+    return std::atan2(2.*w*z,1.-2.*z*z);
 }
 inline bool covariance_valid(const std::vector<double>& c,std::size_t n){
     if(n==0||c.size()!=n*n)return false;
