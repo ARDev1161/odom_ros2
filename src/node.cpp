@@ -1,4 +1,7 @@
 #include "odom_ros2/mapping.hpp"
+#include "odom_ros2/msg/quality_evidence.hpp"
+#include "odom_ros2/msg/estimate_status.hpp"
+#include <odom/quality.hpp>
 #include <odom/backends/mherb.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
@@ -53,6 +56,8 @@ struct Input {
 class Node final:public rclcpp_lifecycle::LifecycleNode {
     using Odom=nav_msgs::msg::Odometry;
     using Diag=diagnostic_msgs::msg::DiagnosticArray;
+    using Quality=odom_ros2::msg::QualityEvidence;
+    using EstimateStatus=odom_ros2::msg::EstimateStatus;
     std::unique_ptr<odom::Fusion> fusion_;
     std::shared_ptr<tf2_ros::Buffer> buffer_;
     std::unique_ptr<tf2_ros::TransformListener> listener_;
@@ -60,6 +65,9 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
     std::map<std::string,Input> inputs_;
     rclcpp_lifecycle::LifecyclePublisher<Odom>::SharedPtr odom_pub_;
     rclcpp_lifecycle::LifecyclePublisher<Diag>::SharedPtr diag_pub_;
+    rclcpp_lifecycle::LifecyclePublisher<EstimateStatus>::SharedPtr status_pub_;
+    rclcpp::Subscription<Quality>::SharedPtr quality_sub_;
+    std::uint64_t bad_evidence_{};
     rclcpp::TimerBase::SharedPtr timer_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr reset_;
     std::vector<rclcpp::ServiceBase::SharedPtr> source_services_;
@@ -86,6 +94,7 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
     void clear(){
         active_=false;timer_.reset();reset_.reset();switch_.reset();source_services_.clear();inputs_.clear();broadcaster_.reset();
         listener_.reset();fusion_.reset();buffer_.reset();odom_pub_.reset();diag_pub_.reset();
+        status_pub_.reset();quality_sub_.reset();bad_evidence_=0;
         last_clock_.reset();last_published_.reset();clock_fault_=false;
     }
     template<std::size_t N>void receive(const std::string& id,const builtin_interfaces::msg::Time& time,
@@ -116,6 +125,28 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
             const auto& p=m->pose.pose.position;
             receive(id,m->header.stamp,m->header.frame_id,std::array<double,6>{p.x,p.y,p.z,0,0,0},m->pose.covariance);});
     }
+    void receive_quality(const Quality& m){
+        if(!active_||!fusion_||!clock_ok())return;
+        const auto s=stamp(m.stamp.sec,m.stamp.nanosec);
+        auto i=inputs_.find(m.source_id);
+        if(!s||*s>*last_clock_||i==inputs_.end()||m.timeline_epoch!=fusion_->timeline_epoch()||
+           (i->second.admission_floor&&*s<=*i->second.admission_floor)||m.valid_for_ns<0||
+           m.kind>Quality::CONTEXT||m.value_type>Quality::ENUMERATION){++bad_evidence_;return;}
+        odom::QualityEvidence q;q.source={m.source_id,m.generation};q.stamp=*s;
+        if(m.has_sequence)q.sequence=m.sequence;
+        if(m.valid_for_ns)q.valid_for=m.valid_for_ns;
+        q.producer=m.producer;q.metric=m.metric;q.unit=m.unit;q.schema_version=m.schema_version;
+        q.kind=m.kind==Quality::QUALITY?odom::EvidenceKind::quality:odom::EvidenceKind::context;
+        q.provenance.assign(m.provenance.begin(),m.provenance.end());
+        switch(m.value_type){
+            case Quality::SCALAR:q.value=m.scalar_value;break;
+            case Quality::BOOLEAN:q.value=m.boolean_value;break;
+            case Quality::INTEGER:q.value=m.integer_value;break;
+            case Quality::ENUMERATION:q.value=m.enum_value;break;
+            default:++bad_evidence_;return;
+        }
+        fusion_->submit_evidence(q);
+    }
     static void key(diagnostic_msgs::msg::DiagnosticStatus& d,std::string k,std::string v){
         diagnostic_msgs::msg::KeyValue kv;kv.key=std::move(k);kv.value=std::move(v);d.values.push_back(std::move(kv));
     }
@@ -133,16 +164,27 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
         key(status,"epoch",std::to_string(fusion_->timeline_epoch()));key(status,"config_revision",std::to_string(fusion_->config_revision()));
         key(status,"prediction_held",e.prediction_held?"true":"false");key(status,"trajectory_gap",e.trajectory_gap?"true":"false");
         if(e.planar_observability){key(status,"physical_rank",std::to_string(e.planar_observability->physical_rank));key(status,"supported_rank",std::to_string(e.planar_observability->supported_rank));}
+        key(status,"adapter_evidence_rejected",std::to_string(bad_evidence_));
         msg.status.push_back(status);
+        EstimateStatus typed;typed.stamp=now;typed.estimate_stamp=rclcpp::Time(e.stamp,get_clock()->get_clock_type());
+        typed.backend=current_backend_;typed.timeline_epoch=fusion_->timeline_epoch();typed.config_revision=fusion_->config_revision();
+        typed.local_valid=valid;typed.global_valid=e.global_valid&&valid;typed.clock_fault=clock_fault_;
+        typed.prediction_held=e.prediction_held;typed.trajectory_gap=e.trajectory_gap;
+        typed.pose_covariance_available=bool(e.pose_covariance);typed.twist_covariance_available=bool(e.twist_covariance);
+        if(e.planar_observability){const auto& o=*e.planar_observability;typed.has_planar_observability=true;typed.physical_axes=o.physical_axes;typed.supported_axes=o.supported_axes;typed.physical_rank=o.physical_rank;typed.supported_rank=o.supported_rank;}
         for(const auto& d:fusion_->diagnostics_at(now.nanoseconds())){
             diagnostic_msgs::msg::DiagnosticStatus x;x.name="odom_ros2/source/"+d.source.id;x.hardware_id="libodom";
             x.level=d.enabled&&d.freshness!=odom::Freshness::fresh?1:0;x.message=d.enabled?"enabled":"disabled";
             key(x,"enabled",d.enabled?"true":"false");key(x,"generation",std::to_string(d.source.generation));key(x,"accepted",std::to_string(d.accepted));key(x,"rejected",std::to_string(d.rejected));
             key(x,"adapter_rejected",std::to_string(inputs_.at(d.source.id).bad));key(x,"last_status",std::to_string(static_cast<int>(d.last_status)));
+            typed.source_ids.push_back(d.source.id);typed.source_generations.push_back(d.source.generation);
+            key(x,"evidence_accepted",std::to_string(d.evidence_accepted));key(x,"evidence_rejected",std::to_string(d.evidence_rejected));
+            key(x,"last_evidence_status",std::to_string(static_cast<int>(d.last_evidence_status)));
+            for(const auto& q:fusion_->evidence_at(d.source.id,now.nanoseconds()))key(x,"evidence."+q.metric,std::to_string(static_cast<int>(q.state)));
             key(x,"freshness",std::to_string(static_cast<int>(d.freshness)));key(x,"trust",std::to_string(d.trust));key(x,"adaptive_noise",std::to_string(d.adaptive_noise_scale));
             if(d.last_innovation.statistics)key(x,"nis",std::to_string(d.last_innovation.statistics->nis));msg.status.push_back(x);
         }
-        diag_pub_->publish(msg);
+        diag_pub_->publish(msg);status_pub_->publish(typed);
         if(!valid||last_published_==e.stamp)return;
         Odom out;out.header.frame_id=reference_;out.child_frame_id=base_;out.header.stamp=rclcpp::Time(e.stamp,get_clock()->get_clock_type());
         const auto& p=e.odom_from_base.translation;const auto& q=e.odom_from_base.rotation_xyzw;
@@ -201,6 +243,28 @@ public:
                 const auto ns=param(prefix+"freshness_ns",int64_t(500000000));in.config.freshness_timeout_ns=ns;
                 const auto depth=param(prefix+"depth",int64_t(10));in.reliable=param(prefix+"reliable",false);
                 in.override_cov=param(prefix+"covariance_override",std::vector<double>{});
+                auto health=std::make_shared<odom::SourceHealthPolicy>();
+                for(const auto& metric:param(prefix+"quality.metrics",std::vector<std::string>{})){
+                    if(metric.empty()||metric.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")!=std::string::npos)throw std::runtime_error("invalid quality metric");
+                    const auto q=prefix+"quality."+metric+".";
+                    odom::EvidenceSchema schema;schema.metric=metric;schema.producer=param(q+"producer",std::string(""));
+                    schema.unit=param(q+"unit",std::string("1"));schema.max_age_ns=param(q+"max_age_ns",int64_t(1000000000));
+                    schema.required=param(q+"required",false);
+                    const auto version=param(q+"version",int64_t(1));if(version<=0||version>std::numeric_limits<uint32_t>::max())throw std::runtime_error("invalid quality version");
+                    schema.version=static_cast<uint32_t>(version);
+                    const auto kind=param(q+"kind",std::string("quality")),type=param(q+"type",std::string("scalar"));
+                    if(kind=="context")schema.kind=odom::EvidenceKind::context;else if(kind!="quality")throw std::runtime_error("invalid evidence kind");
+                    if(type=="scalar")schema.type=odom::EvidenceType::scalar;
+                    else if(type=="boolean")schema.type=odom::EvidenceType::boolean;
+                    else if(type=="integer")schema.type=odom::EvidenceType::integer;
+                    else if(type=="enumeration")schema.type=odom::EvidenceType::enumeration;
+                    else throw std::runtime_error("invalid evidence type");
+                    schema.enum_values=param(q+"enum_values",std::vector<std::string>{});
+                    if(param(q+"has_minimum",false))schema.minimum=param(q+"minimum",0.);
+                    if(param(q+"has_maximum",false))schema.maximum=param(q+"maximum",0.);
+                    health->schemas.push_back(std::move(schema));
+                }
+                if(!health->schemas.empty()){if(!odom::valid_health_policy(*health))throw std::runtime_error("invalid health policy "+id);in.config.health_policy=health;}
                 in.indices=axes(in.adapter,in.config.model);
                 if(in.topic.empty()||!topics.insert(in.topic).second||!good_frame(in.config.sensor_frame)||in.config.reference_frame!=reference_||
                     ns<=0||depth<=0||depth>1000||in.indices.empty()||(!in.override_cov.empty()&&!covariance_valid(in.override_cov,in.indices.size())))throw std::runtime_error("invalid source "+id);
@@ -211,7 +275,7 @@ public:
             auto tf=std::make_shared<TF>(buffer_,get_clock()->get_clock_type());
             auto f=std::make_unique<odom::Fusion>(base_,std::move(backend),tf);
             if(f->configure_sources(configs)!=odom::Status::ok)throw std::runtime_error("unsupported source configuration");
-            odom_pub_=create_publisher<Odom>("odom",10);diag_pub_=create_publisher<Diag>("diagnostics",10);
+            odom_pub_=create_publisher<Odom>("odom",10);diag_pub_=create_publisher<Diag>("diagnostics",10);status_pub_=create_publisher<EstimateStatus>("~/estimate_status",10);
             if(publish_tf_)broadcaster_=std::make_unique<tf2_ros::TransformBroadcaster>(*this);
             fusion_=std::move(f);
             reset_=create_service<std_srvs::srv::Trigger>("~/reset_timeline",[this](const std_srvs::srv::Trigger::Request::SharedPtr,std_srvs::srv::Trigger::Response::SharedPtr r){
@@ -255,13 +319,14 @@ public:
     CB on_activate(const rclcpp_lifecycle::State&)override{
         try{
             for(auto& x:inputs_)subscribe(x.second);
-            odom_pub_->on_activate();diag_pub_->on_activate();active_=true;
+            quality_sub_=create_subscription<Quality>("~/quality",10,[this](Quality::ConstSharedPtr m){receive_quality(*m);});
+            odom_pub_->on_activate();diag_pub_->on_activate();status_pub_->on_activate();active_=true;
             timer_=create_wall_timer(100ms,[this]{publish();});return CB::SUCCESS;
-        }catch(const std::exception& e){active_=false;timer_.reset();for(auto& x:inputs_)x.second.subscription.reset();RCLCPP_ERROR(get_logger(),"%s",e.what());return CB::FAILURE;}
+        }catch(const std::exception& e){active_=false;timer_.reset();quality_sub_.reset();for(auto& x:inputs_)x.second.subscription.reset();RCLCPP_ERROR(get_logger(),"%s",e.what());return CB::FAILURE;}
     }
     CB on_deactivate(const rclcpp_lifecycle::State&)override{
         active_=false;timer_.reset();for(auto& x:inputs_)x.second.subscription.reset();
-        odom_pub_->on_deactivate();diag_pub_->on_deactivate();return CB::SUCCESS;
+        odom_pub_->on_deactivate();diag_pub_->on_deactivate();status_pub_->on_deactivate();return CB::SUCCESS;
     }
     CB on_cleanup(const rclcpp_lifecycle::State&)override{clear();return CB::SUCCESS;}
     CB on_shutdown(const rclcpp_lifecycle::State&)override{clear();return CB::SUCCESS;}
