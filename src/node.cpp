@@ -59,11 +59,11 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
     rclcpp_lifecycle::LifecyclePublisher<Diag>::SharedPtr diag_pub_;
     rclcpp::TimerBase::SharedPtr timer_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr reset_;
-    OnSetParametersCallbackHandle::SharedPtr guard_;
+    rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr guard_;
     std::string base_,reference_;
     bool active_{},publish_tf_{},clock_fault_{};
     double timeout_{.5},unobserved_{1e6};
-    std::optional<odom::Stamp> last_clock_;
+    std::optional<odom::Stamp> last_clock_,last_published_;
     template<class T>T param(const std::string& name,T fallback){
         if(!has_parameter(name))declare_parameter<T>(name,fallback);
         return get_parameter(name).get_value<T>();
@@ -80,7 +80,7 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
     void clear(){
         active_=false;timer_.reset();reset_.reset();inputs_.clear();broadcaster_.reset();
         listener_.reset();fusion_.reset();buffer_.reset();odom_pub_.reset();diag_pub_.reset();
-        last_clock_.reset();clock_fault_=false;
+        last_clock_.reset();last_published_.reset();clock_fault_=false;
     }
     template<std::size_t N>void receive(const std::string& id,const builtin_interfaces::msg::Time& time,
        const std::string& frame,const std::array<double,N>& v,const std::array<double,N*N>& cov){
@@ -135,7 +135,7 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
             if(d.last_innovation.statistics)key(x,"nis",std::to_string(d.last_innovation.statistics->nis));msg.status.push_back(x);
         }
         diag_pub_->publish(msg);
-        if(!valid)return;
+        if(!valid||last_published_==e.stamp)return;
         Odom out;out.header.frame_id=reference_;out.child_frame_id=base_;out.header.stamp=rclcpp::Time(e.stamp,get_clock()->get_clock_type());
         const auto& p=e.odom_from_base.translation;const auto& q=e.odom_from_base.rotation_xyzw;
         out.pose.pose.position.x=p[0];out.pose.pose.position.y=p[1];out.pose.pose.position.z=p[2];
@@ -144,7 +144,7 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
         out.twist.twist.angular.x=e.body_twist[3];out.twist.twist.angular.y=e.body_twist[4];out.twist.twist.angular.z=e.body_twist[5];
         out.pose.covariance=*e.pose_covariance;out.twist.covariance=*e.twist_covariance;
         for(int i:{2,3,4}){out.pose.covariance[i*7]=unobserved_;out.twist.covariance[i*7]=unobserved_;}
-        odom_pub_->publish(out);
+        odom_pub_->publish(out);last_published_=e.stamp;
         if(publish_tf_){geometry_msgs::msg::TransformStamped t;t.header=out.header;t.child_frame_id=base_;
             t.transform.translation.x=p[0];t.transform.translation.y=p[1];t.transform.translation.z=p[2];t.transform.rotation=out.pose.pose.orientation;broadcaster_->sendTransform(t);}
     }
@@ -199,7 +199,7 @@ public:
             reset_=create_service<std_srvs::srv::Trigger>("~/reset_timeline",[this](const std_srvs::srv::Trigger::Request::SharedPtr,std_srvs::srv::Trigger::Response::SharedPtr r){
                 if(active_){r->success=false;r->message="deactivate first";return;}
                 r->success=fusion_->reset_timeline(odom::ResetMode::reset_local_origin)==odom::Status::ok;
-                if(r->success){clock_fault_=false;last_clock_.reset();for(auto& x:inputs_)x.second.sequence=0;}
+                if(r->success){clock_fault_=false;last_clock_.reset();last_published_.reset();for(auto& x:inputs_)x.second.sequence=0;}
                 r->message=r->success?"reset":"reset rejected";});
             return CB::SUCCESS;
         }catch(const std::exception& e){RCLCPP_ERROR(get_logger(),"%s",e.what());clear();return CB::FAILURE;}

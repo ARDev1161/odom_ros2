@@ -42,6 +42,8 @@ jobs:
         shell: bash
         run: |
           source /opt/ros/jazzy/setup.bash
-          colcon build --paths . --cmake-args -DCMAKE_BUILD_TYPE=Release -Dlibodom_DIR=/tmp/core-install/lib/cmake/libodom
+          colcon build --paths . --cmake-args -DCMAKE_BUILD_TYPE=Release -Dlibodom_ROOT=/tmp/core-install
           colcon test --paths . --event-handlers console_direct+
           colcon test-result --verbose
+          source install/setup.bash
+          python3 test/smoke.py
