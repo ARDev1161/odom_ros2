@@ -35,7 +35,7 @@ jobs:
       - name: Build installed libodom
         shell: bash
         run: |
-          cmake -S .deps/libodom -B /tmp/core-build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX=/tmp/core-install -DLIBODOM_WITH_MHERB_UKF=ON -DLIBODOM_KALMAN_INCLUDE_DIR="$PWD/.deps/kalman/include" -DFETCHCONTENT_FULLY_DISCONNECTED=ON
+          cmake -S .deps/libodom -B /tmp/core-build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX=/tmp/core-install -DLIBODOM_WITH_MHERB_UKF=ON -DLIBODOM_WITH_MHERB_SR_EKF=ON -DLIBODOM_WITH_MHERB_SR_UKF=ON -DLIBODOM_WITH_CUBATURE_CKF=ON -DLIBODOM_WITH_IMM=ON -DLIBODOM_KALMAN_INCLUDE_DIR="$PWD/.deps/kalman/include" -DFETCHCONTENT_FULLY_DISCONNECTED=ON
           cmake --build /tmp/core-build -j2
           cmake --install /tmp/core-build
       - name: Build and test ROS package

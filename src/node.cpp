@@ -2,7 +2,7 @@
 #include "odom_ros2/msg/quality_evidence.hpp"
 #include "odom_ros2/msg/estimate_status.hpp"
 #include <odom/quality.hpp>
-#include <odom/backends/mherb.hpp>
+#include "odom_ros2/backend_catalog.hpp"
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
 #include <tf2_ros/buffer.h>
@@ -73,6 +73,7 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
     std::vector<rclcpp::ServiceBase::SharedPtr> source_services_;
     rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr switch_;
     std::string current_backend_;
+    std::vector<odom::BackendInfo> available_backends_;
     rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr guard_;
     std::string base_,reference_;
     bool active_{},publish_tf_{},clock_fault_{};
@@ -160,7 +161,7 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
         Diag msg;msg.header.stamp=now;
         diagnostic_msgs::msg::DiagnosticStatus status;status.name="odom_ros2/estimate";status.hardware_id="libodom";
         status.level=valid?0:1;status.message=clock_fault_?"clock reset required":valid?"valid":"invalid or stale";
-        key(status,"backend",current_backend_);key(status,"local_valid",valid?"true":"false");key(status,"stamp_ns",std::to_string(e.stamp));
+        key(status,"backend",current_backend_);std::string available;for(const auto& b:available_backends_){if(!available.empty())available+=",";available+=b.id;}key(status,"available_backends",available);key(status,"local_valid",valid?"true":"false");key(status,"stamp_ns",std::to_string(e.stamp));
         key(status,"epoch",std::to_string(fusion_->timeline_epoch()));key(status,"config_revision",std::to_string(fusion_->config_revision()));
         key(status,"prediction_held",e.prediction_held?"true":"false");key(status,"trajectory_gap",e.trajectory_gap?"true":"false");
         if(e.planar_observability){key(status,"physical_rank",std::to_string(e.planar_observability->physical_rank));key(status,"supported_rank",std::to_string(e.planar_observability->supported_rank));}
@@ -214,10 +215,7 @@ public:
             publish_tf_=param("publish.local_tf",false);timeout_=param("publish.timeout_s",.5);unobserved_=param("publish.unobserved_variance",1e6);
             if(!good_frame(base_)||!good_frame(reference_)||base_==reference_||!std::isfinite(timeout_)||timeout_<=0||timeout_>60||!std::isfinite(unobserved_)||unobserved_<1000)throw std::runtime_error("invalid output configuration");
             odom::PlanarOptions options;options.reference_frame=reference_;options.validity_timeout=timeout_;
-            odom::BackendRegistry registry;odom::register_mherb_ekf(registry,options);
-#ifdef WITH_UKF
-            odom::register_mherb_ukf(registry,options);
-#endif
+            odom::BackendRegistry registry;populate_registry(registry,options,base_);available_backends_=registry.available();
             current_backend_=param("backend",std::string("mherb.ekf"));auto backend=registry.create(current_backend_);
             if(!backend)throw std::runtime_error("backend unavailable");
             std::vector<odom::SourceConfig> configs;
@@ -302,10 +300,11 @@ public:
                         r->message=std::to_string(static_cast<int>(s));
                     }));
             }
-#ifdef WITH_UKF
+#if defined(WITH_UKF) && defined(WITH_MHERB)
             switch_=create_service<std_srvs::srv::SetBool>("~/use_ukf",
                 [this](const std_srvs::srv::SetBool::Request::SharedPtr q,std_srvs::srv::SetBool::Response::SharedPtr r){
                     std::string desired=q->data?"mherb.ukf":"mherb.ekf";
+                    if(current_backend_!="mherb.ekf"&&current_backend_!="mherb.ukf"){r->message="switch only between configured EKF/UKF";return;}
                     if(desired==current_backend_){r->success=true;r->message="unchanged";return;}
                     if(!clock_ok()){r->message="clock reset required";return;}
                     const auto s=fusion_->switch_planar_filter(q->data?odom::make_mherb_ukf():odom::make_mherb_ekf());
