@@ -243,8 +243,8 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
         s.arrival_stamp=*last_clock_;
         s.evidence_ids.push_back({msg.evidence_stream,msg.evidence_epoch,msg.evidence_sequence});
         auto result=odom::normalize_metric_motion(s,in.config);
-        if(result.status!=odom::Status::ok||!result.measurement){++in.bad;return;}
-        fusion_->submit(*result.measurement);
+        if(result.status!=odom::Status::ok||!result.observation){++in.bad;return;}
+        fusion_->submit(*result.observation);
     }
     void subscribe(Input& in){
         auto qos=rclcpp::QoS(rclcpp::KeepLast(in.depth));
