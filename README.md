@@ -1,3 +1,5 @@
 # odom_ros2
 
-Portable ROS 2 integration for [libodom](https://github.com/ARDev1161/libodom). Development is on `dev`; main is reserved for releases.
+ROS 2 lifecycle adapter for libodom. Initial M9 draft: planar EKF/optional UKF, configurable repeated sources, exact acquisition TF2, standard Odometry/Twist/IMU/position input, diagnostics and optional local TF. Build with installed libodom (CI pin 9b6bceb69567899f04e4d10759e9fee0bce843e6), then colcon build. Launch with `ros2 launch odom_ros2 odom.launch.py`; configure and activate explicitly using `ros2 lifecycle set /odom configure` and `ros2 lifecycle set /odom activate`.
+
+The example requires a source actually measuring vx, vy and yaw rate. Use wheel_twist for vx/wz only; no fabricated lateral measurement. Full motion validity depends on core observability. Default TF publication off. Output uses acquisition stamp and is suppressed on stale/invalid estimate; no timer extrapolation in this initial profile. Backward clock jumps stop admission until deactivation and explicit reset service or cleanup. Config changes require cleanup. Standard message input lacks upstream lineage, so never configure correlated observations as independent. Unknown covariance rejects unless a calibrated override is configured. No robot OS packaging, no global alignment/interval/quality interfaces yet. CI pending.
