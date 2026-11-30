@@ -64,6 +64,7 @@ jobs:
           ROS_DOMAIN_ID=75 python3 test/encoder_smoke.py
           ROS_DOMAIN_ID=76 python3 test/partial_smoke.py
           ROS_DOMAIN_ID=77 python3 test/quality_policy_smoke.py
+          ROS_DOMAIN_ID=81 python3 test/global_posterior_smoke.py
           ROS_DOMAIN_ID=74 python3 test/relative_smoke.py --reject-only
 
   graph:
@@ -88,7 +89,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ARDev1161/rf2o_laser_odometry
-          ref: 1176fcc6afc50336f214735bce491b633575b04f
+          ref: 997c5ea54d1db0e815a84177fba25f05e8502319
           path: .deps/rf2o
           persist-credentials: false
       - name: Install ROS and graph build dependencies
@@ -145,12 +146,12 @@ jobs:
             echo "Missing RF2O unexpectedly accepted"; exit 1
           fi
           grep -q 'RF2O calibrated relative executable missing' /tmp/rf2o-missing.log
-          test "$(git -C .deps/rf2o rev-parse HEAD)" = "1176fcc6afc50336f214735bce491b633575b04f"
+          test "$(git -C .deps/rf2o rev-parse HEAD)" = "997c5ea54d1db0e815a84177fba25f05e8502319"
           export RF2O_WITH_ODOM_ROS2=1
           colcon build --paths .deps/rf2o --build-base /tmp/rf2o-build --install-base /tmp/rf2o-install --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DRF2O_WITH_ODOM_ROS2=ON
           source /tmp/rf2o-install/setup.bash
           colcon build --paths . --build-base /tmp/with-rf2o-build --install-base /tmp/with-rf2o-install --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -Dlibodom_ROOT=/tmp/core-install -DODOM_ROS2_BACKENDS=gtsam_graph -DODOM_ROS2_WITH_RF2O=ON -DODOM_ROS2_RF2O_PREFIX=/tmp/rf2o-install/rf2o_laser_odometry
           source /tmp/with-rf2o-install/setup.bash
           test -f /tmp/with-rf2o-install/odom_ros2/share/odom_ros2/launch/rf2o.launch.py
-          ! ldd /tmp/with-rf2o-install/odom_ros2/lib/odom_ros2/odom_node | grep -i rf2o
+          if ldd /tmp/with-rf2o-install/odom_ros2/lib/odom_ros2/odom_node | awk '{print $1}' | grep -i rf2o; then echo "Unexpected RF2O linked library"; exit 1; fi
           ROS_DOMAIN_ID=80 python3 test/rf2o_graph_smoke.py

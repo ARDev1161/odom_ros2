@@ -89,8 +89,14 @@ def main():
             until(node,lambda:states[-1].source_generations[0]!=old);settle(.35)
             c=scan();assert len(out)==1
             e=scan(.34,.43,.02)
-            until(node,lambda:len(out)==2 and ns(states[-1].estimate_stamp)==ns(e.header.stamp))
-            assert out[-1].source_generation!=old and out[-1].evidence_sequence==1
+            until(node,lambda:len(out)==2)
+            try:
+                until(node,lambda:ns(states[-1].estimate_stamp)==ns(e.header.stamp))
+            except RuntimeError:
+                print("RF2O_RESET_ADMISSION_DEBUG",diags,states[-1],out[-1],flush=True)
+                raise
+            assert count("accepted")==2
+            assert out[-1].source_generation!=old and out[-1].evidence_sequence==2
             assert ns(out[-1].start_stamp)==ns(c.header.stamp)>ns(b.header.stamp)
             assert not tf and not legacy and not local
             print("RF2O_GRAPH_END_TO_END_PASS")

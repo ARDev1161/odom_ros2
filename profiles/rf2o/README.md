@@ -1,5 +1,5 @@
 # External RF2O profile (M9.05b)
-Pinned producer: ARDev1161/rf2o_laser_odometry 1176fcc6afc50336f214735bce491b633575b04f.
+Pinned producer: ARDev1161/rf2o_laser_odometry 997c5ea54d1db0e815a84177fba25f05e8502319.
 GPLv3 process stays separate. No RF2O library is linked into odom_ros2 or libodom.
 Build against the same installed ROS 2 message definitions:
 1. Install graph-enabled libodom, build odom_ros2 normally (RF2O OFF).
@@ -21,4 +21,4 @@ not publish TF. Use exact static mounting TF; no ground truth input.
 RF2O-only relative observations do not guarantee full local validity: other
 independent motion constraints can be necessary. No real calibration supplied;
 test fixtures are not deployment parameters. Producer epoch must be updated
-and wrapper source reset on producer restart.
+and wrapper source reset on producer restart. Sequences remain monotonic under the same producer epoch, even across generation and timeline resets.
