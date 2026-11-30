@@ -31,7 +31,7 @@ jobs:
       - name: Install build dependencies
         run: |
           apt-get update
-          apt-get install -y libeigen3-dev python3-colcon-common-extensions ros-jazzy-ament-cmake-gtest ros-jazzy-rclcpp-lifecycle ros-jazzy-diagnostic-msgs ros-jazzy-tf2-ros ros-jazzy-nav-msgs ros-jazzy-sensor-msgs ros-jazzy-std-srvs ros-jazzy-rosidl-default-generators ros-jazzy-rosidl-default-runtime
+          apt-get install -y libeigen3-dev python3-colcon-common-extensions ros-jazzy-ament-cmake-gtest ros-jazzy-rclcpp-lifecycle ros-jazzy-diagnostic-msgs ros-jazzy-tf2-ros ros-jazzy-nav-msgs ros-jazzy-sensor-msgs ros-jazzy-std-srvs ros-jazzy-rosidl-default-generators ros-jazzy-rosidl-default-runtime ros-jazzy-rosbag2-py ros-jazzy-rosbag2-storage-default-plugins ros-jazzy-rosgraph-msgs ros-jazzy-tf2-msgs
       - name: Build installed libodom
         shell: bash
         run: |
@@ -47,3 +47,4 @@ jobs:
           colcon test-result --verbose
           source install/setup.bash
           python3 test/smoke.py
+          python3 test/bag_replay.py
