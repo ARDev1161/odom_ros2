@@ -1,0 +1,25 @@
+# Versioned optional metadata, never a physical motion observation.
+uint8 QUALITY=0
+uint8 CONTEXT=1
+uint8 SCALAR=0
+uint8 BOOLEAN=1
+uint8 INTEGER=2
+uint8 ENUMERATION=3
+builtin_interfaces/Time stamp
+string<=128 source_id
+uint64 generation
+uint64 timeline_epoch
+bool has_sequence
+uint64 sequence
+int64 valid_for_ns
+string<=128 producer
+string<=128 metric
+string<=128 unit
+uint32 schema_version
+uint8 kind
+uint8 value_type
+float64 scalar_value
+bool boolean_value
+int64 integer_value
+string<=128 enum_value
+string<=128[<=16] provenance
