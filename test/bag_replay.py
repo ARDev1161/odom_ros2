@@ -16,7 +16,7 @@ from geometry_msgs.msg import TransformStamped
 from rosgraph_msgs.msg import Clock
 from tf2_msgs.msg import TFMessage
 from std_srvs.srv import Trigger
-from odom_ros2.msg import EstimateStatus, GlobalObservation
+from odom_ros2.msg import EstimateStatus, GlobalObservation, GlobalCorrection
 from geometry_msgs.msg import PoseWithCovarianceStamped
 import rosbag2_py
 from smoke import until, call
@@ -64,10 +64,12 @@ def main():
         try:
             life=node.create_client(ChangeState,"/odom/change_state")
             reset=node.create_client(Trigger,"/odom/reset_timeline")
+            global_reset=node.create_client(Trigger,"/odom/reset_global_alignment")
             clock=node.create_publisher(Clock,"/clock",10)
             wheel=node.create_publisher(Odometry,"/wheel/bag",10)
             static=node.create_publisher(TFMessage,"/tf_static",QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
-            states=[];out=[];tf=[];global_tf=[];global_poses=[]
+            states=[];out=[];tf=[];global_tf=[];global_poses=[];events=[]
+            node.create_subscription(GlobalCorrection,"/odom/global_correction",events.append,QoSProfile(depth=16,durability=DurabilityPolicy.TRANSIENT_LOCAL))
             global_in=node.create_publisher(GlobalObservation,"/odom/global_observation",10)
             node.create_subscription(PoseWithCovarianceStamped,"/global_pose",global_poses.append,10)
             node.create_subscription(EstimateStatus,"/odom/estimate_status",states.append,10)
@@ -119,6 +121,20 @@ def main():
                         assert abs(global_tf[-1].transform.translation.x-10.)<.001
                         assert abs(global_tf[-1].transform.translation.y-2.)<.001
                         assert global_tf[-1].child_frame_id=="odom"
+                        until(node,lambda:events and events[-1].has_current and states[-1].has_global_revision)
+                        revision=events[-1].revision;local_count=len(out);tf_count=len(global_tf);pose_count=len(global_poses)
+                        assert call(node,global_reset,Trigger.Request()).success
+                        until(node,lambda:events[-1].kind==GlobalCorrection.RESET and not states[-1].global_valid)
+                        z.evidence_sequence=5;z.pose.position.x+=1.
+                        global_in.publish(z)
+                        until(node,lambda:events[-1].revision>revision+1 and states[-1].global_valid and len(global_poses)>pose_count)
+                        assert ns(global_poses[-1].header.stamp)==t
+                        assert abs(global_poses[-1].pose.pose.position.x-z.pose.position.x)<.001
+                        assert not states[-1].global_tf_current
+                        assert len(out)==local_count and len(global_tf)==tf_count
+                if count==5:
+                    until(node,lambda:global_tf and ns(global_tf[-1].header.stamp)==t and states[-1].global_tf_current)
+                    assert abs(global_tf[-1].transform.translation.x-11.)<.001
             assert count==21
             assert abs(out[-1].pose.pose.position.x-.8)<.03
             assert all(ns(a.header.stamp)<ns(b.header.stamp) for a,b in zip(out,out[1:]))

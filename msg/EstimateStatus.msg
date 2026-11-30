@@ -18,3 +18,13 @@ uint32 physical_rank
 uint32 supported_rank
 string[<=64] source_ids
 uint64[<=64] source_generations
+
+# Global revision changes independently of the local estimate stamp.
+bool has_global_revision
+uint64 global_revision
+bool has_global_anchor
+builtin_interfaces/Time global_anchor_stamp
+bool[3] global_observed_axes
+bool has_global_heading
+builtin_interfaces/Time global_heading_stamp
+bool global_tf_current
