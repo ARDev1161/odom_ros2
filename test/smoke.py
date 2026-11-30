@@ -7,7 +7,7 @@ from lifecycle_msgs.srv import ChangeState
 from lifecycle_msgs.msg import Transition
 from nav_msgs.msg import Odometry
 from diagnostic_msgs.msg import DiagnosticArray
-from std_srvs.srv import Trigger
+from std_srvs.srv import Trigger, SetBool
 
 def until(node, predicate, timeout=15.0):
     end=time.monotonic()+timeout
@@ -40,6 +40,9 @@ def main():
     try:
         life=node.create_client(ChangeState,"/odom/change_state")
         reset=node.create_client(Trigger,"/odom/reset_timeline")
+        enable=node.create_client(SetBool,"/odom/sources/wheel/enable")
+        reset_source=node.create_client(Trigger,"/odom/sources/wheel/reset")
+        switch=node.create_client(SetBool,"/odom/use_ukf")
         odoms=[];diags={}
         node.create_subscription(Odometry,"/odom",lambda x:odoms.append(x),10)
         def diag(msg):
@@ -81,6 +84,31 @@ def main():
         assert x.pose.covariance[14]>=1000. and abs(x.twist.twist.linear.x-.4)<.05
         stamps=[m.header.stamp.sec*10**9+m.header.stamp.nanosec for m in odoms]
         assert all(a<b for a,b in zip(stamps,stamps[1:])), "duplicate or reversed odometry stamp"
+        def feed(duration=.7):
+            end=time.monotonic()+duration
+            while time.monotonic()<end:
+                wheel.publish(msg())
+                rclpy.spin_once(node,timeout_sec=.03)
+                time.sleep(.02)
+        old_generation=diags["odom_ros2/source/wheel"]["generation"]
+        assert call(node,switch,SetBool.Request(data=True)).success
+        feed()
+        until(node,lambda:diags.get("odom_ros2/estimate",{}).get("backend")=="mherb.ukf")
+        assert call(node,enable,SetBool.Request(data=False)).success
+        until(node,lambda:diags.get("odom_ros2/source/wheel",{}).get("enabled")=="false")
+        count=len(odoms);feed(.3);assert len(odoms)==count
+        assert call(node,enable,SetBool.Request(data=True)).success
+        feed()
+        until(node,lambda:diags.get("odom_ros2/source/wheel",{}).get("enabled")=="true")
+        assert diags["odom_ros2/source/wheel"]["generation"]!=old_generation
+        assert len(odoms)>count
+        before=diags["odom_ros2/source/wheel"]["generation"]
+        assert call(node,reset_source,Trigger.Request()).success
+        feed()
+        until(node,lambda:diags.get("odom_ros2/source/wheel",{}).get("generation")!=before)
+        assert call(node,switch,SetBool.Request(data=False)).success
+        feed()
+        until(node,lambda:diags.get("odom_ros2/estimate",{}).get("backend")=="mherb.ekf")
         until(node,lambda:diags.get("odom_ros2/estimate",{}).get("local_valid")=="false")
         count=len(odoms)
         transition(Transition.TRANSITION_DEACTIVATE)

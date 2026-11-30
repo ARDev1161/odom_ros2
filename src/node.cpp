@@ -11,6 +11,8 @@
 #include <sensor_msgs/msg/imu.hpp>
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <std_srvs/srv/trigger.hpp>
+#include <std_srvs/srv/set_bool.hpp>
+#include <limits>
 #include <chrono>
 #include <map>
 #include <set>
@@ -43,6 +45,7 @@ struct Input {
     std::vector<int> indices;
     std::vector<double> override_cov;
     std::uint64_t sequence{},bad{};
+    std::optional<odom::Stamp> admission_floor;
     int depth{10};
     bool reliable{};
     rclcpp::SubscriptionBase::SharedPtr subscription;
@@ -59,6 +62,9 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
     rclcpp_lifecycle::LifecyclePublisher<Diag>::SharedPtr diag_pub_;
     rclcpp::TimerBase::SharedPtr timer_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr reset_;
+    std::vector<rclcpp::ServiceBase::SharedPtr> source_services_;
+    rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr switch_;
+    std::string current_backend_;
     rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr guard_;
     std::string base_,reference_;
     bool active_{},publish_tf_{},clock_fault_{};
@@ -78,7 +84,7 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
         last_clock_=now;return !clock_fault_&&now>0;
     }
     void clear(){
-        active_=false;timer_.reset();reset_.reset();inputs_.clear();broadcaster_.reset();
+        active_=false;timer_.reset();reset_.reset();switch_.reset();source_services_.clear();inputs_.clear();broadcaster_.reset();
         listener_.reset();fusion_.reset();buffer_.reset();odom_pub_.reset();diag_pub_.reset();
         last_clock_.reset();last_published_.reset();clock_fault_=false;
     }
@@ -86,10 +92,12 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
        const std::string& frame,const std::array<double,N>& v,const std::array<double,N*N>& cov){
         if(!active_||!fusion_||!clock_ok())return;
         auto& in=inputs_.at(id);
+        if(!in.config.enabled)return;
         auto s=stamp(time.sec,time.nanosec);
         const auto expected=in.adapter=="pose_position"?in.config.reference_frame:in.config.sensor_frame;
-        if(!s||*s>*last_clock_||frame!=expected){++in.bad;return;}
+        if(!s||*s>*last_clock_||(in.admission_floor&&*s<=*in.admission_floor)||frame!=expected){++in.bad;return;}
         auto handle=fusion_->source(id);if(!handle){++in.bad;return;}
+        if(in.sequence==std::numeric_limits<std::uint64_t>::max()){++in.bad;return;}
         odom::Measurement m;m.source=*handle;m.stamp=*s;m.sequence=++in.sequence;m.arrival_stamp=*last_clock_;
         if(!map_observation(m,v,cov,in.indices,in.override_cov)){++in.bad;return;}
         fusion_->submit(m);
@@ -121,7 +129,7 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
         Diag msg;msg.header.stamp=now;
         diagnostic_msgs::msg::DiagnosticStatus status;status.name="odom_ros2/estimate";status.hardware_id="libodom";
         status.level=valid?0:1;status.message=clock_fault_?"clock reset required":valid?"valid":"invalid or stale";
-        key(status,"local_valid",valid?"true":"false");key(status,"stamp_ns",std::to_string(e.stamp));
+        key(status,"backend",current_backend_);key(status,"local_valid",valid?"true":"false");key(status,"stamp_ns",std::to_string(e.stamp));
         key(status,"epoch",std::to_string(fusion_->timeline_epoch()));key(status,"config_revision",std::to_string(fusion_->config_revision()));
         key(status,"prediction_held",e.prediction_held?"true":"false");key(status,"trajectory_gap",e.trajectory_gap?"true":"false");
         if(e.planar_observability){key(status,"physical_rank",std::to_string(e.planar_observability->physical_rank));key(status,"supported_rank",std::to_string(e.planar_observability->supported_rank));}
@@ -129,7 +137,7 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
         for(const auto& d:fusion_->diagnostics_at(now.nanoseconds())){
             diagnostic_msgs::msg::DiagnosticStatus x;x.name="odom_ros2/source/"+d.source.id;x.hardware_id="libodom";
             x.level=d.enabled&&d.freshness!=odom::Freshness::fresh?1:0;x.message=d.enabled?"enabled":"disabled";
-            key(x,"generation",std::to_string(d.source.generation));key(x,"accepted",std::to_string(d.accepted));key(x,"rejected",std::to_string(d.rejected));
+            key(x,"enabled",d.enabled?"true":"false");key(x,"generation",std::to_string(d.source.generation));key(x,"accepted",std::to_string(d.accepted));key(x,"rejected",std::to_string(d.rejected));
             key(x,"adapter_rejected",std::to_string(inputs_.at(d.source.id).bad));key(x,"last_status",std::to_string(static_cast<int>(d.last_status)));
             key(x,"freshness",std::to_string(static_cast<int>(d.freshness)));key(x,"trust",std::to_string(d.trust));key(x,"adaptive_noise",std::to_string(d.adaptive_noise_scale));
             if(d.last_innovation.statistics)key(x,"nis",std::to_string(d.last_innovation.statistics->nis));msg.status.push_back(x);
@@ -168,7 +176,7 @@ public:
 #ifdef WITH_UKF
             odom::register_mherb_ukf(registry,options);
 #endif
-            auto backend=registry.create(param("backend",std::string("mherb.ekf")));
+            current_backend_=param("backend",std::string("mherb.ekf"));auto backend=registry.create(current_backend_);
             if(!backend)throw std::runtime_error("backend unavailable");
             std::vector<odom::SourceConfig> configs;
             auto ids=param("sources",std::vector<std::string>{});if(ids.size()>64)throw std::runtime_error("too many sources");
@@ -180,6 +188,16 @@ public:
                 in.topic=param(prefix+"topic",std::string(""));in.config.sensor_frame=param(prefix+"sensor_frame",base_);
                 in.config.reference_frame=param(prefix+"reference_frame",reference_);in.config.enabled=param(prefix+"enabled",true);
                 in.config.noise_scale=param(prefix+"noise_scale",1.);in.config.report_innovation=true;
+                const auto gate=param(prefix+"innovation_gate_nis",0.);
+                if(!std::isfinite(gate)||gate<0)throw std::runtime_error("invalid innovation gate "+id);
+                if(gate>0)in.config.innovation_gate_nis=gate;
+                auto lineage=std::make_shared<odom::SourceProvenance>();
+                lineage->complete=param(prefix+"provenance.complete",false);
+                lineage->physical_sources=param(prefix+"provenance.physical_sources",std::vector<std::string>{});
+                lineage->correlation_groups=param(prefix+"provenance.correlation_groups",std::vector<std::string>{});
+                lineage->failure_groups=param(prefix+"provenance.failure_groups",std::vector<std::string>{});
+                lineage->dependencies=param(prefix+"provenance.dependencies",std::vector<std::string>{});
+                if(lineage->complete||!lineage->physical_sources.empty()||!lineage->correlation_groups.empty()||!lineage->failure_groups.empty()||!lineage->dependencies.empty())in.config.provenance=lineage;
                 const auto ns=param(prefix+"freshness_ns",int64_t(500000000));in.config.freshness_timeout_ns=ns;
                 const auto depth=param(prefix+"depth",int64_t(10));in.reliable=param(prefix+"reliable",false);
                 in.override_cov=param(prefix+"covariance_override",std::vector<double>{});
@@ -199,8 +217,38 @@ public:
             reset_=create_service<std_srvs::srv::Trigger>("~/reset_timeline",[this](const std_srvs::srv::Trigger::Request::SharedPtr,std_srvs::srv::Trigger::Response::SharedPtr r){
                 if(active_){r->success=false;r->message="deactivate first";return;}
                 r->success=fusion_->reset_timeline(odom::ResetMode::reset_local_origin)==odom::Status::ok;
-                if(r->success){clock_fault_=false;last_clock_.reset();last_published_.reset();for(auto& x:inputs_)x.second.sequence=0;}
+                if(r->success){clock_fault_=false;last_clock_.reset();last_published_.reset();for(auto& x:inputs_){x.second.sequence=0;x.second.admission_floor.reset();}}
                 r->message=r->success?"reset":"reset rejected";});
+            for(auto& item:inputs_){
+                const auto id=item.first;
+                source_services_.push_back(create_service<std_srvs::srv::SetBool>("~/sources/"+id+"/enable",
+                    [this,id](const std_srvs::srv::SetBool::Request::SharedPtr q,std_srvs::srv::SetBool::Response::SharedPtr r){
+                        auto& in=inputs_.at(id);
+                        if(q->data==in.config.enabled){r->success=true;r->message="unchanged";return;}
+                        if(!clock_ok()){r->message="clock reset required";return;}
+                        const auto s=fusion_->set_enabled(id,q->data);r->success=s==odom::Status::ok;
+                        if(r->success){in.config.enabled=q->data;in.sequence=0;in.admission_floor=*last_clock_;}
+                        r->message=std::to_string(static_cast<int>(s));
+                    }));
+                source_services_.push_back(create_service<std_srvs::srv::Trigger>("~/sources/"+id+"/reset",
+                    [this,id](const std_srvs::srv::Trigger::Request::SharedPtr,std_srvs::srv::Trigger::Response::SharedPtr r){
+                        if(!clock_ok()){r->message="clock reset required";return;}
+                        const auto s=fusion_->reset_source(id);r->success=s==odom::Status::ok;
+                        if(r->success){auto& in=inputs_.at(id);in.sequence=0;in.admission_floor=*last_clock_;}
+                        r->message=std::to_string(static_cast<int>(s));
+                    }));
+            }
+#ifdef WITH_UKF
+            switch_=create_service<std_srvs::srv::SetBool>("~/use_ukf",
+                [this](const std_srvs::srv::SetBool::Request::SharedPtr q,std_srvs::srv::SetBool::Response::SharedPtr r){
+                    std::string desired=q->data?"mherb.ukf":"mherb.ekf";
+                    if(desired==current_backend_){r->success=true;r->message="unchanged";return;}
+                    if(!clock_ok()){r->message="clock reset required";return;}
+                    const auto s=fusion_->switch_planar_filter(q->data?odom::make_mherb_ukf():odom::make_mherb_ekf());
+                    r->success=s==odom::Status::ok;if(r->success)current_backend_.swap(desired);
+                    r->message=std::to_string(static_cast<int>(s));
+                });
+#endif
             return CB::SUCCESS;
         }catch(const std::exception& e){RCLCPP_ERROR(get_logger(),"%s",e.what());clear();return CB::FAILURE;}
     }
