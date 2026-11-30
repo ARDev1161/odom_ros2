@@ -16,7 +16,8 @@ from geometry_msgs.msg import TransformStamped
 from rosgraph_msgs.msg import Clock
 from tf2_msgs.msg import TFMessage
 from std_srvs.srv import Trigger
-from odom_ros2.msg import EstimateStatus
+from odom_ros2.msg import EstimateStatus, GlobalObservation
+from geometry_msgs.msg import PoseWithCovarianceStamped
 import rosbag2_py
 from smoke import until, call
 
@@ -54,6 +55,7 @@ def main():
         node=Node("odom_bag_fixture")
         child=subprocess.Popen(["ros2","run","odom_ros2","odom_node","--ros-args",
             "-p","use_sim_time:=true","-p","publish.local_tf:=true",
+            "-p","global.enabled:=true","-p","publish.global_tf:=true","-p","global.stream:=fixture_map",
             "-p","sources:=[wheel]","-p","source.wheel.adapter:=odometry_twist",
             "-p","source.wheel.model:=wheel_planar_twist","-p","source.wheel.topic:=/wheel/bag",
             "-p","source.wheel.sensor_frame:=rotated_sensor"])
@@ -63,10 +65,15 @@ def main():
             clock=node.create_publisher(Clock,"/clock",10)
             wheel=node.create_publisher(Odometry,"/wheel/bag",10)
             static=node.create_publisher(TFMessage,"/tf_static",QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
-            states=[];out=[];tf=[]
+            states=[];out=[];tf=[];global_tf=[];global_poses=[]
+            global_in=node.create_publisher(GlobalObservation,"/odom/global_observation",10)
+            node.create_subscription(PoseWithCovarianceStamped,"/global_pose",global_poses.append,10)
             node.create_subscription(EstimateStatus,"/odom/estimate_status",states.append,10)
             node.create_subscription(Odometry,"/odom",out.append,10)
-            node.create_subscription(TFMessage,"/tf",lambda m:tf.extend(m.transforms),10)
+            def on_tf(m):
+                for x in m.transforms:
+                    (global_tf if x.header.frame_id=="map" else tf).append(x)
+            node.create_subscription(TFMessage,"/tf",on_tf,10)
             def transition(t):
                 req=ChangeState.Request();req.transition.id=t
                 assert call(node,life,req).success
@@ -79,7 +86,7 @@ def main():
                 static.publish(TFMessage(transforms=[t]))
             transition(Transition.TRANSITION_CONFIGURE)
             transition(Transition.TRANSITION_ACTIVATE)
-            until(node,lambda:wheel.get_subscription_count()>0 and clock.get_subscription_count()>0 and static.get_subscription_count()>0)
+            until(node,lambda:wheel.get_subscription_count()>0 and clock.get_subscription_count()>0 and static.get_subscription_count()>0 and global_in.get_subscription_count()>0)
             tick(10*NS)
             mount()
             # Let the independent TF listener consume the durable static transform.
@@ -94,6 +101,19 @@ def main():
                 assert abs(out[-1].twist.twist.linear.x-.4)<.01
                 assert abs(out[-1].twist.twist.linear.y)<.01
                 count+=1
+                if count in (2,4):
+                    z=GlobalObservation();set_time(z.stamp,t);z.timeline_epoch=states[-1].timeline_epoch
+                    z.evidence_stream="fixture_map";z.evidence_epoch=1;z.evidence_sequence=count;z.map_frame="map";z.sensor_frame="base_link"
+                    z.position_only=count==2;z.pose.position.x=10+out[-1].pose.pose.position.x;z.pose.position.y=2.
+                    z.pose.orientation.w=1.;z.covariance=[.01,0.,0.,.01] if z.position_only else [.01,0.,0.,0.,.01,0.,0.,0.,.01]
+                    global_in.publish(z)
+                    if count==2:
+                        time.sleep(.3);rclpy.spin_once(node,timeout_sec=.1);assert not global_poses and not global_tf
+                    else:
+                        until(node,lambda:states[-1].global_valid and global_tf and global_poses)
+                        assert abs(global_tf[-1].transform.translation.x-10.)<.001
+                        assert abs(global_tf[-1].transform.translation.y-2.)<.001
+                        assert global_tf[-1].child_frame_id=="odom"
             assert count==21
             assert abs(out[-1].pose.pose.position.x-.8)<.03
             assert all(ns(a.header.stamp)<ns(b.header.stamp) for a,b in zip(out,out[1:]))
@@ -103,7 +123,7 @@ def main():
             # Pause simulation: wall time alone must not produce motion or a new stamp.
             before=len(out);time.sleep(.7)
             rclpy.spin_once(node,timeout_sec=.1);assert len(out)==before
-            tick(13*NS);until(node,lambda:not states[-1].local_valid)
+            tick(13*NS);until(node,lambda:not states[-1].local_valid and not states[-1].global_valid)
             tick(5*NS);until(node,lambda:states[-1].clock_fault and not states[-1].local_valid)
             old_epoch=states[-1].timeline_epoch
             m.header.stamp.sec=5;m.header.stamp.nanosec=0;wheel.publish(m)
@@ -112,7 +132,7 @@ def main():
             assert call(node,reset,Trigger.Request()).success
             transition(Transition.TRANSITION_ACTIVATE)
             tick(6*NS);mount();time.sleep(.3)
-            until(node,lambda:states[-1].timeline_epoch==old_epoch+1 and not states[-1].clock_fault)
+            until(node,lambda:states[-1].timeline_epoch==old_epoch+1 and not states[-1].clock_fault and not states[-1].global_valid)
             set_time(m.header.stamp,6*NS);wheel.publish(m)
             until(node,lambda:len(out)>before)
             assert ns(out[-1].header.stamp)==6*NS and abs(out[-1].pose.pose.position.x)<.01

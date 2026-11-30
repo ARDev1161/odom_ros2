@@ -1,6 +1,7 @@
 #include "odom_ros2/mapping.hpp"
 #include "odom_ros2/msg/quality_evidence.hpp"
 #include "odom_ros2/msg/estimate_status.hpp"
+#include "odom_ros2/msg/global_observation.hpp"
 #include <odom/quality.hpp>
 #include "odom_ros2/backend_catalog.hpp"
 #include <rclcpp/rclcpp.hpp>
@@ -58,6 +59,8 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
     using Diag=diagnostic_msgs::msg::DiagnosticArray;
     using Quality=odom_ros2::msg::QualityEvidence;
     using EstimateStatus=odom_ros2::msg::EstimateStatus;
+    using GlobalObservation=odom_ros2::msg::GlobalObservation;
+    using GlobalPose=geometry_msgs::msg::PoseWithCovarianceStamped;
     std::unique_ptr<odom::Fusion> fusion_;
     std::shared_ptr<tf2_ros::Buffer> buffer_;
     std::unique_ptr<tf2_ros::TransformListener> listener_;
@@ -68,6 +71,14 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
     rclcpp_lifecycle::LifecyclePublisher<EstimateStatus>::SharedPtr status_pub_;
     rclcpp::Subscription<Quality>::SharedPtr quality_sub_;
     std::uint64_t bad_evidence_{};
+    bool global_enabled_{},global_tf_{};
+    std::string map_,global_stream_,global_sensor_,global_topic_;
+    std::uint64_t global_accepted_{},global_rejected_{};
+    odom::Status last_global_status_{odom::Status::uninitialized};
+    std::optional<odom::Stamp> last_global_published_;
+    rclcpp::Subscription<GlobalObservation>::SharedPtr global_sub_;
+    rclcpp_lifecycle::LifecyclePublisher<GlobalPose>::SharedPtr global_pub_;
+    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr global_reset_;
     rclcpp::TimerBase::SharedPtr timer_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr reset_;
     std::vector<rclcpp::ServiceBase::SharedPtr> source_services_;
@@ -96,6 +107,7 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
         active_=false;timer_.reset();reset_.reset();switch_.reset();source_services_.clear();inputs_.clear();broadcaster_.reset();
         listener_.reset();fusion_.reset();buffer_.reset();odom_pub_.reset();diag_pub_.reset();
         status_pub_.reset();quality_sub_.reset();bad_evidence_=0;
+        global_sub_.reset();global_pub_.reset();global_reset_.reset();last_global_published_.reset();global_accepted_=global_rejected_=0;last_global_status_=odom::Status::uninitialized;
         last_clock_.reset();last_published_.reset();clock_fault_=false;
     }
     template<std::size_t N>void receive(const std::string& id,const builtin_interfaces::msg::Time& time,
@@ -148,6 +160,45 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
         }
         fusion_->submit_evidence(q);
     }
+    void receive_global(const GlobalObservation& m){
+        if(!active_||!global_enabled_||!fusion_||!clock_ok())return;
+        auto reject=[this](odom::Status s){last_global_status_=s;++global_rejected_;};
+        const auto t=stamp(m.stamp.sec,m.stamp.nanosec);
+        if(!t||*t>*last_clock_||m.timeline_epoch!=fusion_->timeline_epoch()){reject(odom::Status::stale_generation);return;}
+        if(m.map_frame!=map_||m.sensor_frame!=global_sensor_||m.evidence_stream!=global_stream_||m.evidence_sequence==0){reject(odom::Status::invalid_configuration);return;}
+        const std::vector<double> cov(m.covariance.begin(),m.covariance.end());
+        if(!covariance_valid(cov,m.position_only?2:3)){reject(odom::Status::invalid_measurement);return;}
+        const odom::EvidenceId evidence{m.evidence_stream,m.evidence_epoch,m.evidence_sequence};
+        odom::Status result;
+        if(m.position_only){
+            odom::AbsolutePlanarPosition z;z.stamp=*t;z.timeline_epoch=m.timeline_epoch;z.map_frame=map_;z.sensor_frame=global_sensor_;
+            z.map_sensor_xy={m.pose.position.x,m.pose.position.y};std::copy(cov.begin(),cov.end(),z.covariance.begin());z.evidence=evidence;
+            result=fusion_->submit_global_position(z);
+        }else{
+            odom::AbsolutePlanarPose z;z.stamp=*t;z.timeline_epoch=m.timeline_epoch;z.map_frame=map_;z.sensor_frame=global_sensor_;
+            z.map_from_sensor.translation={m.pose.position.x,m.pose.position.y,m.pose.position.z};
+            z.map_from_sensor.rotation_xyzw={m.pose.orientation.x,m.pose.orientation.y,m.pose.orientation.z,m.pose.orientation.w};
+            std::copy(cov.begin(),cov.end(),z.covariance.begin());z.evidence=evidence;result=fusion_->submit_global_pose(z);
+        }
+        if(result==odom::Status::ok){++global_accepted_;last_global_status_=result;}else reject(result);
+    }
+    void publish_global(const odom::Estimate& e,bool valid){
+        if(!valid||!global_pub_||last_global_published_==e.stamp)return;
+        auto pose=fusion_->global_pose_at(e.stamp);
+        if(pose.status!=odom::Status::ok||!pose.pose||!pose.pose->valid||!pose.pose->covariance||!e.map_from_odom)return;
+        const auto& z=*pose.pose;GlobalPose out;out.header.frame_id=map_;out.header.stamp=rclcpp::Time(e.stamp,get_clock()->get_clock_type());
+        const auto& p=z.map_from_base.translation;const auto& q=z.map_from_base.rotation_xyzw;
+        out.pose.pose.position.x=p[0];out.pose.pose.position.y=p[1];out.pose.pose.position.z=p[2];
+        out.pose.pose.orientation.x=q[0];out.pose.pose.orientation.y=q[1];out.pose.pose.orientation.z=q[2];out.pose.pose.orientation.w=q[3];
+        const int axes[]={0,1,5};
+        for(int i:{2,3,4})out.pose.covariance[i*7]=unobserved_;
+        for(int i=0;i<3;++i)for(int j=0;j<3;++j)out.pose.covariance[axes[i]*6+axes[j]]=(*z.covariance)[i*3+j];
+        global_pub_->publish(out);last_global_published_=e.stamp;
+        if(global_tf_){geometry_msgs::msg::TransformStamped t;t.header=out.header;t.child_frame_id=reference_;
+            const auto& a=*e.map_from_odom;t.transform.translation.x=a.translation[0];t.transform.translation.y=a.translation[1];t.transform.translation.z=a.translation[2];
+            t.transform.rotation.x=a.rotation_xyzw[0];t.transform.rotation.y=a.rotation_xyzw[1];t.transform.rotation.z=a.rotation_xyzw[2];t.transform.rotation.w=a.rotation_xyzw[3];
+            broadcaster_->sendTransform(t);}
+    }
     static void key(diagnostic_msgs::msg::DiagnosticStatus& d,std::string k,std::string v){
         diagnostic_msgs::msg::KeyValue kv;kv.key=std::move(k);kv.value=std::move(v);d.values.push_back(std::move(kv));
     }
@@ -158,6 +209,8 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
         const bool fresh=clock&&e.stamp>0&&e.stamp<=now.nanoseconds()&&
             static_cast<long double>(now.nanoseconds())-e.stamp<=timeout_*1e9;
         const bool valid=fresh&&e.local_valid&&!e.prediction_held&&!e.trajectory_gap&&e.pose_covariance&&e.twist_covariance;
+        const auto anchor=global_enabled_?fusion_->global_anchor_at(now.nanoseconds()):odom::AnchorQuery{};
+        const bool global_valid=valid&&e.global_valid&&anchor.status==odom::Status::ok&&anchor.anchor&&anchor.anchor->map_from_odom;
         Diag msg;msg.header.stamp=now;
         diagnostic_msgs::msg::DiagnosticStatus status;status.name="odom_ros2/estimate";status.hardware_id="libodom";
         status.level=valid?0:1;status.message=clock_fault_?"clock reset required":valid?"valid":"invalid or stale";
@@ -166,10 +219,12 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
         key(status,"prediction_held",e.prediction_held?"true":"false");key(status,"trajectory_gap",e.trajectory_gap?"true":"false");
         if(e.planar_observability){key(status,"physical_rank",std::to_string(e.planar_observability->physical_rank));key(status,"supported_rank",std::to_string(e.planar_observability->supported_rank));}
         key(status,"adapter_evidence_rejected",std::to_string(bad_evidence_));
+        key(status,"global_valid",global_valid?"true":"false");key(status,"global_accepted",std::to_string(global_accepted_));key(status,"global_rejected",std::to_string(global_rejected_));key(status,"global_last_status",std::to_string(static_cast<int>(last_global_status_)));
+        if(auto event=fusion_->last_global_correction())key(status,"global_revision",std::to_string(event->revision));
         msg.status.push_back(status);
         EstimateStatus typed;typed.stamp=now;typed.estimate_stamp=rclcpp::Time(e.stamp,get_clock()->get_clock_type());
         typed.backend=current_backend_;typed.timeline_epoch=fusion_->timeline_epoch();typed.config_revision=fusion_->config_revision();
-        typed.local_valid=valid;typed.global_valid=e.global_valid&&valid;typed.clock_fault=clock_fault_;
+        typed.local_valid=valid;typed.global_valid=global_valid;typed.clock_fault=clock_fault_;
         typed.prediction_held=e.prediction_held;typed.trajectory_gap=e.trajectory_gap;
         typed.pose_covariance_available=bool(e.pose_covariance);typed.twist_covariance_available=bool(e.twist_covariance);
         if(e.planar_observability){const auto& o=*e.planar_observability;typed.has_planar_observability=true;typed.physical_axes=o.physical_axes;typed.supported_axes=o.supported_axes;typed.physical_rank=o.physical_rank;typed.supported_rank=o.supported_rank;}
@@ -186,6 +241,7 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
             if(d.last_innovation.statistics)key(x,"nis",std::to_string(d.last_innovation.statistics->nis));msg.status.push_back(x);
         }
         diag_pub_->publish(msg);status_pub_->publish(typed);
+        publish_global(e,global_valid);
         if(!valid||last_published_==e.stamp)return;
         Odom out;out.header.frame_id=reference_;out.child_frame_id=base_;out.header.stamp=rclcpp::Time(e.stamp,get_clock()->get_clock_type());
         const auto& p=e.odom_from_base.translation;const auto& q=e.odom_from_base.rotation_xyzw;
@@ -205,6 +261,7 @@ public:
         param("frames.odom",std::string("odom"));param("publish.local_tf",false);
         param("publish.timeout_s",.5);param("publish.unobserved_variance",1e6);
         param("sources",std::vector<std::string>{});
+        param("global.enabled",false);param("publish.global_tf",false);param("frames.map",std::string("map"));
         guard_=add_on_set_parameters_callback([this](const std::vector<rclcpp::Parameter>& p){
             rcl_interfaces::msg::SetParametersResult r;r.successful=!fusion_;
             if(fusion_){r.reason="cleanup before changing configuration";}return r;});
@@ -214,6 +271,9 @@ public:
             base_=param("frames.base",std::string("base_link"));reference_=param("frames.odom",std::string("odom"));
             publish_tf_=param("publish.local_tf",false);timeout_=param("publish.timeout_s",.5);unobserved_=param("publish.unobserved_variance",1e6);
             if(!good_frame(base_)||!good_frame(reference_)||base_==reference_||!std::isfinite(timeout_)||timeout_<=0||timeout_>60||!std::isfinite(unobserved_)||unobserved_<1000)throw std::runtime_error("invalid output configuration");
+            global_enabled_=param("global.enabled",false);global_tf_=param("publish.global_tf",false);map_=param("frames.map",std::string("map"));
+            if(global_tf_&&!global_enabled_)throw std::runtime_error("global TF requires enabled alignment");
+            if(global_enabled_&&(!good_frame(map_)||map_==base_||map_==reference_))throw std::runtime_error("invalid map frame");
             odom::PlanarOptions options;options.reference_frame=reference_;options.validity_timeout=timeout_;
             odom::BackendRegistry registry;populate_registry(registry,options,base_);available_backends_=registry.available();
             current_backend_=param("backend",std::string("mherb.ekf"));auto backend=registry.create(current_backend_);
@@ -273,14 +333,32 @@ public:
             auto tf=std::make_shared<TF>(buffer_,get_clock()->get_clock_type());
             auto f=std::make_unique<odom::Fusion>(base_,std::move(backend),tf);
             if(f->configure_sources(configs)!=odom::Status::ok)throw std::runtime_error("unsupported source configuration");
+            if(global_enabled_){
+#ifndef WITH_MHERB
+                throw std::runtime_error("global alignment requires installed mherb EKF correction");
+#else
+                global_stream_=param("global.stream",std::string(""));global_sensor_=param("global.sensor_frame",base_);
+                global_topic_=param("global.topic",std::string("~/global_observation"));
+                auto age=param("global.max_anchor_age_ns",int64_t(5000000000LL));
+                auto cap=param("global.history_capacity",int64_t(256));auto history=param("global.history_age_ns",int64_t(5000000000LL));
+                if(global_stream_.empty()||global_stream_.size()>128||!good_frame(global_sensor_)||global_topic_.empty()||age<=0||age>60000000000LL||cap<=0||cap>4096||history<=0)
+                    throw std::runtime_error("invalid global configuration");
+                odom::PoseHistoryOptions hist;hist.capacity=static_cast<std::size_t>(cap);hist.max_age_ns=history;hist.max_interpolation_gap_ns=std::min<int64_t>(history,100000000);
+                if(f->configure_pose_history(hist)!=odom::Status::ok||f->configure_global_alignment(std::make_unique<odom::GlobalAlignment>(odom::make_mherb_ekf(),odom::AlignmentOptions{age}))!=odom::Status::ok)
+                    throw std::runtime_error("global alignment unsupported");
+                global_pub_=create_publisher<GlobalPose>("global_pose",10);
+#endif
+            }
             odom_pub_=create_publisher<Odom>("odom",10);diag_pub_=create_publisher<Diag>("diagnostics",10);status_pub_=create_publisher<EstimateStatus>("~/estimate_status",10);
-            if(publish_tf_)broadcaster_=std::make_unique<tf2_ros::TransformBroadcaster>(*this);
+            if(publish_tf_||global_tf_)broadcaster_=std::make_unique<tf2_ros::TransformBroadcaster>(*this);
             fusion_=std::move(f);
             reset_=create_service<std_srvs::srv::Trigger>("~/reset_timeline",[this](const std_srvs::srv::Trigger::Request::SharedPtr,std_srvs::srv::Trigger::Response::SharedPtr r){
                 if(active_){r->success=false;r->message="deactivate first";return;}
                 r->success=fusion_->reset_timeline(odom::ResetMode::reset_local_origin)==odom::Status::ok;
-                if(r->success){clock_fault_=false;last_clock_.reset();last_published_.reset();for(auto& x:inputs_){x.second.sequence=0;x.second.admission_floor.reset();}}
+                if(r->success){clock_fault_=false;last_clock_.reset();last_published_.reset();last_global_published_.reset();for(auto& x:inputs_){x.second.sequence=0;x.second.admission_floor.reset();}}
                 r->message=r->success?"reset":"reset rejected";});
+            if(global_enabled_)global_reset_=create_service<std_srvs::srv::Trigger>("~/reset_global_alignment",[this](const std_srvs::srv::Trigger::Request::SharedPtr,std_srvs::srv::Trigger::Response::SharedPtr r){
+                const auto s=fusion_->reset_global_alignment();r->success=s==odom::Status::ok;r->message=std::to_string(static_cast<int>(s));});
             for(auto& item:inputs_){
                 const auto id=item.first;
                 source_services_.push_back(create_service<std_srvs::srv::SetBool>("~/sources/"+id+"/enable",
@@ -319,13 +397,14 @@ public:
         try{
             for(auto& x:inputs_)subscribe(x.second);
             quality_sub_=create_subscription<Quality>("~/quality",10,[this](Quality::ConstSharedPtr m){receive_quality(*m);});
+            if(global_enabled_){global_sub_=create_subscription<GlobalObservation>(global_topic_,10,[this](GlobalObservation::ConstSharedPtr m){receive_global(*m);});global_pub_->on_activate();}
             odom_pub_->on_activate();diag_pub_->on_activate();status_pub_->on_activate();active_=true;
             timer_=create_wall_timer(100ms,[this]{publish();});return CB::SUCCESS;
-        }catch(const std::exception& e){active_=false;timer_.reset();quality_sub_.reset();for(auto& x:inputs_)x.second.subscription.reset();RCLCPP_ERROR(get_logger(),"%s",e.what());return CB::FAILURE;}
+        }catch(const std::exception& e){active_=false;timer_.reset();quality_sub_.reset();global_sub_.reset();for(auto& x:inputs_)x.second.subscription.reset();RCLCPP_ERROR(get_logger(),"%s",e.what());return CB::FAILURE;}
     }
     CB on_deactivate(const rclcpp_lifecycle::State&)override{
         active_=false;timer_.reset();for(auto& x:inputs_)x.second.subscription.reset();
-        odom_pub_->on_deactivate();diag_pub_->on_deactivate();status_pub_->on_deactivate();return CB::SUCCESS;
+        odom_pub_->on_deactivate();diag_pub_->on_deactivate();status_pub_->on_deactivate();if(global_pub_)global_pub_->on_deactivate();return CB::SUCCESS;
     }
     CB on_cleanup(const rclcpp_lifecycle::State&)override{clear();return CB::SUCCESS;}
     CB on_shutdown(const rclcpp_lifecycle::State&)override{clear();return CB::SUCCESS;}
