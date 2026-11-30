@@ -1,0 +1,226 @@
+#include "odom_ros2/mapping.hpp"
+#include <odom/backends/mherb.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include <rclcpp_lifecycle/lifecycle_node.hpp>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
+#include <tf2_ros/transform_broadcaster.h>
+#include <nav_msgs/msg/odometry.hpp>
+#include <geometry_msgs/msg/twist_with_covariance_stamped.hpp>
+#include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
+#include <sensor_msgs/msg/imu.hpp>
+#include <diagnostic_msgs/msg/diagnostic_array.hpp>
+#include <std_srvs/srv/trigger.hpp>
+#include <chrono>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <algorithm>
+using namespace std::chrono_literals;
+namespace odom_ros2 {
+using CB=rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn;
+class TF final:public odom::ITransformProvider {
+    std::shared_ptr<tf2_ros::Buffer> b_;
+    rcl_clock_type_t clock_;
+public:
+    TF(std::shared_ptr<tf2_ros::Buffer> b,rcl_clock_type_t c):b_(std::move(b)),clock_(c){}
+    std::optional<odom::Transform> lookup(const odom::FrameId& parent,const odom::FrameId& child,odom::Stamp s)const override{
+        if(parent==child)return odom::Transform{};
+        if(s<=0)return {}; // TF2 time zero means latest, never use it for acquisition
+        try{
+            const auto t=b_->lookupTransform(parent,child,rclcpp::Time(s,clock_),rclcpp::Duration::from_seconds(0)).transform;
+            odom::Transform out{{t.translation.x,t.translation.y,t.translation.z},{t.rotation.x,t.rotation.y,t.rotation.z,t.rotation.w}};
+            double q=0;for(auto x:out.translation)if(!std::isfinite(x))return {};
+            for(auto x:out.rotation_xyzw){if(!std::isfinite(x))return {};q+=x*x;}
+            if(std::abs(q-1)>1e-6)return {};
+            return out;
+        }catch(const tf2::TransformException&){return {};}
+    }
+};
+struct Input {
+    odom::SourceConfig config;
+    std::string topic,adapter;
+    std::vector<int> indices;
+    std::vector<double> override_cov;
+    std::uint64_t sequence{},bad{};
+    int depth{10};
+    bool reliable{};
+    rclcpp::SubscriptionBase::SharedPtr subscription;
+};
+class Node final:public rclcpp_lifecycle::LifecycleNode {
+    using Odom=nav_msgs::msg::Odometry;
+    using Diag=diagnostic_msgs::msg::DiagnosticArray;
+    std::unique_ptr<odom::Fusion> fusion_;
+    std::shared_ptr<tf2_ros::Buffer> buffer_;
+    std::unique_ptr<tf2_ros::TransformListener> listener_;
+    std::unique_ptr<tf2_ros::TransformBroadcaster> broadcaster_;
+    std::map<std::string,Input> inputs_;
+    rclcpp_lifecycle::LifecyclePublisher<Odom>::SharedPtr odom_pub_;
+    rclcpp_lifecycle::LifecyclePublisher<Diag>::SharedPtr diag_pub_;
+    rclcpp::TimerBase::SharedPtr timer_;
+    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr reset_;
+    rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr guard_;
+    std::string base_,reference_;
+    bool active_{},publish_tf_{},clock_fault_{};
+    double timeout_{.5},unobserved_{1e6};
+    std::optional<odom::Stamp> last_clock_,last_published_;
+    template<class T>T param(const std::string& name,T fallback){
+        if(!has_parameter(name))declare_parameter<T>(name,fallback);
+        return get_parameter(name).get_value<T>();
+    }
+    static bool good_frame(const std::string& x){return !x.empty()&&x.front()!='/'&&x.find(' ')==std::string::npos;}
+    static std::array<double,6> twist(const geometry_msgs::msg::Twist& t){
+        return {t.linear.x,t.linear.y,t.linear.z,t.angular.x,t.angular.y,t.angular.z};
+    }
+    bool clock_ok(){
+        const auto now=get_clock()->now().nanoseconds();
+        if(last_clock_&&now<*last_clock_)clock_fault_=true;
+        last_clock_=now;return !clock_fault_&&now>0;
+    }
+    void clear(){
+        active_=false;timer_.reset();reset_.reset();inputs_.clear();broadcaster_.reset();
+        listener_.reset();fusion_.reset();buffer_.reset();odom_pub_.reset();diag_pub_.reset();
+        last_clock_.reset();last_published_.reset();clock_fault_=false;
+    }
+    template<std::size_t N>void receive(const std::string& id,const builtin_interfaces::msg::Time& time,
+       const std::string& frame,const std::array<double,N>& v,const std::array<double,N*N>& cov){
+        if(!active_||!fusion_||!clock_ok())return;
+        auto& in=inputs_.at(id);
+        auto s=stamp(time.sec,time.nanosec);
+        const auto expected=in.adapter=="pose_position"?in.config.reference_frame:in.config.sensor_frame;
+        if(!s||*s>*last_clock_||frame!=expected){++in.bad;return;}
+        auto handle=fusion_->source(id);if(!handle){++in.bad;return;}
+        odom::Measurement m;m.source=*handle;m.stamp=*s;m.sequence=++in.sequence;m.arrival_stamp=*last_clock_;
+        if(!map_observation(m,v,cov,in.indices,in.override_cov)){++in.bad;return;}
+        fusion_->submit(m);
+    }
+    void subscribe(Input& in){
+        auto qos=rclcpp::QoS(rclcpp::KeepLast(in.depth));
+        if(in.reliable)qos.reliable();else qos.best_effort();
+        const auto id=in.config.id;
+        if(in.adapter=="odometry_twist")in.subscription=create_subscription<Odom>(in.topic,qos,[this,id](Odom::ConstSharedPtr m){
+            receive(id,m->header.stamp,m->child_frame_id,twist(m->twist.twist),m->twist.covariance);});
+        else if(in.adapter=="twist")in.subscription=create_subscription<geometry_msgs::msg::TwistWithCovarianceStamped>(in.topic,qos,[this,id](geometry_msgs::msg::TwistWithCovarianceStamped::ConstSharedPtr m){
+            receive(id,m->header.stamp,m->header.frame_id,twist(m->twist.twist),m->twist.covariance);});
+        else if(in.adapter=="imu_gyro")in.subscription=create_subscription<sensor_msgs::msg::Imu>(in.topic,qos,[this,id](sensor_msgs::msg::Imu::ConstSharedPtr m){
+            receive(id,m->header.stamp,m->header.frame_id,std::array<double,3>{m->angular_velocity.x,m->angular_velocity.y,m->angular_velocity.z},m->angular_velocity_covariance);});
+        else if(in.adapter=="pose_position")in.subscription=create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(in.topic,qos,[this,id](geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr m){
+            const auto& p=m->pose.pose.position;
+            receive(id,m->header.stamp,m->header.frame_id,std::array<double,6>{p.x,p.y,p.z,0,0,0},m->pose.covariance);});
+    }
+    static void key(diagnostic_msgs::msg::DiagnosticStatus& d,std::string k,std::string v){
+        diagnostic_msgs::msg::KeyValue kv;kv.key=std::move(k);kv.value=std::move(v);d.values.push_back(std::move(kv));
+    }
+    void publish(){
+        if(!active_||!fusion_)return;
+        const bool clock=clock_ok();const auto now=get_clock()->now();
+        auto e=fusion_->snapshot();
+        const bool fresh=clock&&e.stamp>0&&e.stamp<=now.nanoseconds()&&
+            static_cast<long double>(now.nanoseconds())-e.stamp<=timeout_*1e9;
+        const bool valid=fresh&&e.local_valid&&!e.prediction_held&&!e.trajectory_gap&&e.pose_covariance&&e.twist_covariance;
+        Diag msg;msg.header.stamp=now;
+        diagnostic_msgs::msg::DiagnosticStatus status;status.name="odom_ros2/estimate";status.hardware_id="libodom";
+        status.level=valid?0:1;status.message=clock_fault_?"clock reset required":valid?"valid":"invalid or stale";
+        key(status,"local_valid",valid?"true":"false");key(status,"stamp_ns",std::to_string(e.stamp));
+        key(status,"epoch",std::to_string(fusion_->timeline_epoch()));key(status,"config_revision",std::to_string(fusion_->config_revision()));
+        key(status,"prediction_held",e.prediction_held?"true":"false");key(status,"trajectory_gap",e.trajectory_gap?"true":"false");
+        if(e.planar_observability){key(status,"physical_rank",std::to_string(e.planar_observability->physical_rank));key(status,"supported_rank",std::to_string(e.planar_observability->supported_rank));}
+        msg.status.push_back(status);
+        for(const auto& d:fusion_->diagnostics_at(now.nanoseconds())){
+            diagnostic_msgs::msg::DiagnosticStatus x;x.name="odom_ros2/source/"+d.source.id;x.hardware_id="libodom";
+            x.level=d.enabled&&d.freshness!=odom::Freshness::fresh?1:0;x.message=d.enabled?"enabled":"disabled";
+            key(x,"generation",std::to_string(d.source.generation));key(x,"accepted",std::to_string(d.accepted));key(x,"rejected",std::to_string(d.rejected));
+            key(x,"adapter_rejected",std::to_string(inputs_.at(d.source.id).bad));key(x,"last_status",std::to_string(static_cast<int>(d.last_status)));
+            key(x,"freshness",std::to_string(static_cast<int>(d.freshness)));key(x,"trust",std::to_string(d.trust));key(x,"adaptive_noise",std::to_string(d.adaptive_noise_scale));
+            if(d.last_innovation.statistics)key(x,"nis",std::to_string(d.last_innovation.statistics->nis));msg.status.push_back(x);
+        }
+        diag_pub_->publish(msg);
+        if(!valid||last_published_==e.stamp)return;
+        Odom out;out.header.frame_id=reference_;out.child_frame_id=base_;out.header.stamp=rclcpp::Time(e.stamp,get_clock()->get_clock_type());
+        const auto& p=e.odom_from_base.translation;const auto& q=e.odom_from_base.rotation_xyzw;
+        out.pose.pose.position.x=p[0];out.pose.pose.position.y=p[1];out.pose.pose.position.z=p[2];
+        out.pose.pose.orientation.x=q[0];out.pose.pose.orientation.y=q[1];out.pose.pose.orientation.z=q[2];out.pose.pose.orientation.w=q[3];
+        out.twist.twist.linear.x=e.body_twist[0];out.twist.twist.linear.y=e.body_twist[1];out.twist.twist.linear.z=e.body_twist[2];
+        out.twist.twist.angular.x=e.body_twist[3];out.twist.twist.angular.y=e.body_twist[4];out.twist.twist.angular.z=e.body_twist[5];
+        out.pose.covariance=*e.pose_covariance;out.twist.covariance=*e.twist_covariance;
+        for(int i:{2,3,4}){out.pose.covariance[i*7]=unobserved_;out.twist.covariance[i*7]=unobserved_;}
+        odom_pub_->publish(out);last_published_=e.stamp;
+        if(publish_tf_){geometry_msgs::msg::TransformStamped t;t.header=out.header;t.child_frame_id=base_;
+            t.transform.translation.x=p[0];t.transform.translation.y=p[1];t.transform.translation.z=p[2];t.transform.rotation=out.pose.pose.orientation;broadcaster_->sendTransform(t);}
+    }
+public:
+    Node():LifecycleNode("odom"){
+        param("backend",std::string("mherb.ekf"));param("frames.base",std::string("base_link"));
+        param("frames.odom",std::string("odom"));param("publish.local_tf",false);
+        param("publish.timeout_s",.5);param("publish.unobserved_variance",1e6);
+        param("sources",std::vector<std::string>{});
+        guard_=add_on_set_parameters_callback([this](const std::vector<rclcpp::Parameter>& p){
+            rcl_interfaces::msg::SetParametersResult r;r.successful=!fusion_;
+            if(fusion_){r.reason="cleanup before changing configuration";}return r;});
+    }
+    CB on_configure(const rclcpp_lifecycle::State&)override{
+        try{
+            base_=param("frames.base",std::string("base_link"));reference_=param("frames.odom",std::string("odom"));
+            publish_tf_=param("publish.local_tf",false);timeout_=param("publish.timeout_s",.5);unobserved_=param("publish.unobserved_variance",1e6);
+            if(!good_frame(base_)||!good_frame(reference_)||base_==reference_||!std::isfinite(timeout_)||timeout_<=0||timeout_>60||!std::isfinite(unobserved_)||unobserved_<1000)throw std::runtime_error("invalid output configuration");
+            odom::PlanarOptions options;options.reference_frame=reference_;options.validity_timeout=timeout_;
+            odom::BackendRegistry registry;odom::register_mherb_ekf(registry,options);
+#ifdef WITH_UKF
+            odom::register_mherb_ukf(registry,options);
+#endif
+            auto backend=registry.create(param("backend",std::string("mherb.ekf")));
+            if(!backend)throw std::runtime_error("backend unavailable");
+            std::vector<odom::SourceConfig> configs;
+            auto ids=param("sources",std::vector<std::string>{});if(ids.size()>64)throw std::runtime_error("too many sources");
+            std::set<std::string> topics;
+            for(const auto& id:ids){
+                if(id.empty()||id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")!=std::string::npos||inputs_.count(id))throw std::runtime_error("invalid source id");
+                const auto prefix="source."+id+".";
+                Input in;in.config.id=id;in.config.model=param(prefix+"model",std::string(""));in.adapter=param(prefix+"adapter",std::string(""));
+                in.topic=param(prefix+"topic",std::string(""));in.config.sensor_frame=param(prefix+"sensor_frame",base_);
+                in.config.reference_frame=param(prefix+"reference_frame",reference_);in.config.enabled=param(prefix+"enabled",true);
+                in.config.noise_scale=param(prefix+"noise_scale",1.);in.config.report_innovation=true;
+                const auto ns=param(prefix+"freshness_ns",int64_t(500000000));in.config.freshness_timeout_ns=ns;
+                const auto depth=param(prefix+"depth",int64_t(10));in.reliable=param(prefix+"reliable",false);
+                in.override_cov=param(prefix+"covariance_override",std::vector<double>{});
+                in.indices=axes(in.adapter,in.config.model);
+                if(in.topic.empty()||!topics.insert(in.topic).second||!good_frame(in.config.sensor_frame)||in.config.reference_frame!=reference_||
+                    ns<=0||depth<=0||depth>1000||in.indices.empty()||(!in.override_cov.empty()&&!covariance_valid(in.override_cov,in.indices.size())))throw std::runtime_error("invalid source "+id);
+                in.depth=static_cast<int>(depth);configs.push_back(in.config);inputs_.emplace(id,std::move(in));
+            }
+            buffer_=std::make_shared<tf2_ros::Buffer>(get_clock());
+            listener_=std::make_unique<tf2_ros::TransformListener>(*buffer_);
+            auto tf=std::make_shared<TF>(buffer_,get_clock()->get_clock_type());
+            auto f=std::make_unique<odom::Fusion>(base_,std::move(backend),tf);
+            if(f->configure_sources(configs)!=odom::Status::ok)throw std::runtime_error("unsupported source configuration");
+            odom_pub_=create_publisher<Odom>("odom",10);diag_pub_=create_publisher<Diag>("diagnostics",10);
+            if(publish_tf_)broadcaster_=std::make_unique<tf2_ros::TransformBroadcaster>(*this);
+            fusion_=std::move(f);
+            reset_=create_service<std_srvs::srv::Trigger>("~/reset_timeline",[this](const std_srvs::srv::Trigger::Request::SharedPtr,std_srvs::srv::Trigger::Response::SharedPtr r){
+                if(active_){r->success=false;r->message="deactivate first";return;}
+                r->success=fusion_->reset_timeline(odom::ResetMode::reset_local_origin)==odom::Status::ok;
+                if(r->success){clock_fault_=false;last_clock_.reset();last_published_.reset();for(auto& x:inputs_)x.second.sequence=0;}
+                r->message=r->success?"reset":"reset rejected";});
+            return CB::SUCCESS;
+        }catch(const std::exception& e){RCLCPP_ERROR(get_logger(),"%s",e.what());clear();return CB::FAILURE;}
+    }
+    CB on_activate(const rclcpp_lifecycle::State&)override{
+        try{
+            for(auto& x:inputs_)subscribe(x.second);
+            odom_pub_->on_activate();diag_pub_->on_activate();active_=true;
+            timer_=create_wall_timer(100ms,[this]{publish();});return CB::SUCCESS;
+        }catch(const std::exception& e){active_=false;timer_.reset();for(auto& x:inputs_)x.second.subscription.reset();RCLCPP_ERROR(get_logger(),"%s",e.what());return CB::FAILURE;}
+    }
+    CB on_deactivate(const rclcpp_lifecycle::State&)override{
+        active_=false;timer_.reset();for(auto& x:inputs_)x.second.subscription.reset();
+        odom_pub_->on_deactivate();diag_pub_->on_deactivate();return CB::SUCCESS;
+    }
+    CB on_cleanup(const rclcpp_lifecycle::State&)override{clear();return CB::SUCCESS;}
+    CB on_shutdown(const rclcpp_lifecycle::State&)override{clear();return CB::SUCCESS;}
+};
+}
+int main(int argc,char** argv){
+    rclcpp::init(argc,argv);
+    auto node=std::make_shared<odom_ros2::Node>();
+    rclcpp::executors::SingleThreadedExecutor ex;ex.add_node(node->get_node_base_interface());ex.spin();rclcpp::shutdown();return 0;
+}

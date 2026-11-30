@@ -1,0 +1,12 @@
+odom:
+  ros__parameters:
+    backend: mherb.ekf
+    frames.base: base_link
+    frames.odom: odom
+    publish.local_tf: false
+    sources: [wheel]
+    source.wheel.adapter: odometry_twist
+    source.wheel.model: wheel_planar_twist
+    source.wheel.topic: /wheel/odom
+    source.wheel.sensor_frame: base_link
+    source.wheel.reference_frame: odom

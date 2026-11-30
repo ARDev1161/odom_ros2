@@ -1,0 +1,49 @@
+name: ROS 2 Jazzy
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    container: ros:jazzy-ros-base
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ARDev1161/libodom
+          ref: 9b6bceb69567899f04e4d10759e9fee0bce843e6
+          path: .deps/libodom
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: mherb/kalman
+          ref: 9f40c2f7bedb08e964297a00a2b9360036590896
+          path: .deps/kalman
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y libeigen3-dev python3-colcon-common-extensions ros-jazzy-ament-cmake-gtest ros-jazzy-rclcpp-lifecycle ros-jazzy-diagnostic-msgs ros-jazzy-tf2-ros ros-jazzy-nav-msgs ros-jazzy-sensor-msgs ros-jazzy-std-srvs
+      - name: Build installed libodom
+        shell: bash
+        run: |
+          cmake -S .deps/libodom -B /tmp/core-build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX=/tmp/core-install -DLIBODOM_WITH_MHERB_UKF=ON -DLIBODOM_KALMAN_INCLUDE_DIR="$PWD/.deps/kalman/include" -DFETCHCONTENT_FULLY_DISCONNECTED=ON
+          cmake --build /tmp/core-build -j2
+          cmake --install /tmp/core-build
+      - name: Build and test ROS package
+        shell: bash
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          colcon build --paths . --cmake-args -DCMAKE_BUILD_TYPE=Release -Dlibodom_ROOT=/tmp/core-install
+          colcon test --paths . --event-handlers console_direct+
+          colcon test-result --verbose
+          source install/setup.bash
+          python3 test/smoke.py
