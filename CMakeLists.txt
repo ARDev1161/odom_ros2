@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(odom_ros2 VERSION 0.1.0 LANGUAGES CXX)
+project(odom_ros2 VERSION 0.1.0 LANGUAGES C CXX)
 find_package(ament_cmake REQUIRED)
 find_package(builtin_interfaces REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
