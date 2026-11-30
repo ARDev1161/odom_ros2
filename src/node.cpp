@@ -13,6 +13,10 @@
 #include <geometry_msgs/msg/twist_with_covariance_stamped.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <sensor_msgs/msg/imu.hpp>
+#ifdef WITH_GNSS
+#include <sensor_msgs/msg/nav_sat_fix.hpp>
+#include <odom/processors/gnss.hpp>
+#endif
 #ifdef WITH_IMU_EVIDENCE
 #include <odom/processors/imu_evidence.hpp>
 #endif
@@ -65,9 +69,11 @@ struct Input {
     std::size_t scan_max_beams{};
     std::unique_ptr<odom::ISourceProcessor> imu_processor;
     std::uint64_t imu_sequence{};
+    std::unique_ptr<odom::ISourceProcessor> gnss_processor;
     void reset_processors(){
         if(scan_processor)scan_processor->reset();
         if(imu_processor)imu_processor->reset();
+        if(gnss_processor)gnss_processor->reset();
         imu_sequence=0;
     }
 };
@@ -187,6 +193,32 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
         }
     }
 #endif
+#ifdef WITH_GNSS
+    void receive_gnss(const std::string& id,const sensor_msgs::msg::NavSatFix& fix){
+        if(!active_||!fusion_||!clock_ok())return;
+        auto& in=inputs_.at(id);
+        if(!in.config.enabled)return;
+        const auto t=stamp(fix.header.stamp.sec,fix.header.stamp.nanosec);
+        const auto handle=fusion_->source(id);
+        if(!t||*t>*last_clock_||!handle||fix.header.frame_id!=in.config.sensor_frame||
+           (in.admission_floor&&*t<=*in.admission_floor)||
+           in.sequence==std::numeric_limits<std::uint64_t>::max()){++in.bad;return;}
+        odom::NumericSample s;s.source=*handle;s.stamp=*t;s.arrival_stamp=*last_clock_;
+        s.sequence=in.sequence+1;s.schema=odom::gnss_fix_schema;
+        s.value={fix.latitude,fix.longitude,fix.altitude,static_cast<double>(fix.status.status)};
+        // Only full known covariance is admitted; approximation/diagonal-only
+        // and unknown matrices provide status evidence, not fabricated motion.
+        if(fix.position_covariance_type==sensor_msgs::msg::NavSatFix::COVARIANCE_TYPE_KNOWN)
+            s.covariance.assign(fix.position_covariance.begin(),fix.position_covariance.end());
+        auto result=in.gnss_processor->process(s);
+        if(!result){++in.bad;return;}
+        for(auto& q:result->evidence){
+            if(!result->observation)q.sequence.reset();
+            fusion_->submit_evidence(q);
+        }
+        if(result->observation){in.sequence=s.sequence;fusion_->submit(*result->observation);}
+    }
+#endif
     void subscribe(Input& in){
         auto qos=rclcpp::QoS(rclcpp::KeepLast(in.depth));
         if(in.reliable)qos.reliable();else qos.best_effort();
@@ -194,6 +226,13 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
 #ifdef WITH_LIDAR_EVIDENCE
         if(in.scan_processor)in.quality_subscription=create_subscription<sensor_msgs::msg::LaserScan>(
             in.scan_topic,qos,[this,id](sensor_msgs::msg::LaserScan::ConstSharedPtr m){receive_scan(id,*m);});
+#endif
+#ifdef WITH_GNSS
+        if(in.gnss_processor){
+            in.subscription=create_subscription<sensor_msgs::msg::NavSatFix>(in.topic,qos,
+                [this,id](sensor_msgs::msg::NavSatFix::ConstSharedPtr m){receive_gnss(id,*m);});
+            return;
+        }
 #endif
         if(in.adapter=="odometry_twist")in.subscription=create_subscription<Odom>(in.topic,qos,[this,id](Odom::ConstSharedPtr m){
             receive(id,m->header.stamp,m->child_frame_id,twist(m->twist.twist),m->twist.covariance);});
@@ -433,10 +472,28 @@ public:
                     health->schemas.insert(health->schemas.end(),schema.schemas.begin(),schema.schemas.end());
 #endif
                 }
+                if(in.adapter=="gnss_fix"){
+#ifndef WITH_GNSS
+                    throw std::runtime_error("GNSS processor component not installed");
+#else
+                    // The application must explicitly assert that odom is the fixed datum ENU.
+                    if(in.config.model!="absolute_position_xy"||!in.override_cov.empty()||
+                       !param(prefix+"gnss.reference_is_datum_enu",false))
+                        throw std::runtime_error("GNSS requires datum ENU and native covariance");
+                    auto datum=param(prefix+"gnss.datum",std::vector<double>{});
+                    if(datum.size()!=3)throw std::runtime_error("GNSS datum requires latitude, longitude, ellipsoid height");
+                    odom::GnssOptions o;o.datum={datum[0],datum[1],datum[2]};
+                    o.max_distance_m=param(prefix+"gnss.max_distance_m",100000.);
+                    o.max_age_ns=param(prefix+"gnss.max_age_ns",int64_t(1000000000));
+                    in.gnss_processor=odom::make_gnss_processor(o);
+                    auto schema=odom::gnss_evidence_schema(o.max_age_ns);
+                    health->schemas.insert(health->schemas.end(),schema.schemas.begin(),schema.schemas.end());
+#endif
+                }
                 if(!health->schemas.empty()){if(!odom::valid_health_policy(*health))throw std::runtime_error("invalid health policy "+id);in.config.health_policy=health;}
                 in.indices=axes(in.adapter,in.config.model);
                 if(in.topic.empty()||!topics.insert(in.topic).second||!good_frame(in.config.sensor_frame)||in.config.reference_frame!=reference_||
-                    ns<=0||depth<=0||depth>1000||in.indices.empty()||(!in.override_cov.empty()&&!covariance_valid(in.override_cov,in.indices.size())))throw std::runtime_error("invalid source "+id);
+                    ns<=0||depth<=0||depth>1000||(in.indices.empty()&&!in.gnss_processor)||(!in.override_cov.empty()&&!covariance_valid(in.override_cov,in.indices.size())))throw std::runtime_error("invalid source "+id);
                 in.depth=static_cast<int>(depth);configs.push_back(in.config);inputs_.emplace(id,std::move(in));
             }
             buffer_=std::make_shared<tf2_ros::Buffer>(get_clock());
