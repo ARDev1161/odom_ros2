@@ -61,3 +61,66 @@ jobs:
           ROS_DOMAIN_ID=71 python3 test/smoke.py
           ROS_DOMAIN_ID=72 python3 test/bag_replay.py
           ROS_DOMAIN_ID=73 python3 test/gnss_smoke.py
+          ROS_DOMAIN_ID=74 python3 test/relative_smoke.py --reject-only
+
+  graph:
+    name: GTSAM installed ROS graph (x86-64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    container: ros:jazzy-ros-base
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ARDev1161/libodom
+          ref: c80735058d01957dbb222f84cc4b93d06371de2d
+          path: .deps/libodom
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: borglab/gtsam
+          ref: 71a25ca36c084cbad1f872e812d6d97fbadfdb05
+          path: .deps/gtsam
+          persist-credentials: false
+      - name: Install ROS and graph build dependencies
+        run: |
+          apt-get update
+          apt-get install -y libeigen3-dev ninja-build python3-colcon-common-extensions ros-jazzy-ament-cmake-gtest ros-jazzy-rclcpp-lifecycle ros-jazzy-diagnostic-msgs ros-jazzy-tf2-ros ros-jazzy-nav-msgs ros-jazzy-sensor-msgs ros-jazzy-std-srvs ros-jazzy-rosidl-default-generators ros-jazzy-rosidl-default-runtime
+      - uses: actions/cache/restore@v4
+        id: gtsam-cache
+        with:
+          path: /tmp/gtsam-install
+          key: gtsam-4.3.0-71a25ca3-jazzy-container-x86-v1
+      - name: Build pinned GTSAM
+        if: steps.gtsam-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          cmake -S .deps/gtsam -B /tmp/gtsam-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/tmp/gtsam-install \
+            -DGTSAM_USE_SYSTEM_EIGEN=ON -DGTSAM_BUILD_UNSTABLE=OFF -DGTSAM_BUILD_TESTS=OFF \
+            -DGTSAM_BUILD_EXAMPLES_ALWAYS=OFF -DGTSAM_BUILD_TIMING_ALWAYS=OFF -DGTSAM_BUILD_PYTHON=OFF \
+            -DGTSAM_INSTALL_MATLAB_TOOLBOX=OFF -DGTSAM_USE_BOOST_FEATURES=OFF -DGTSAM_ENABLE_BOOST_SERIALIZATION=OFF \
+            -DGTSAM_WITH_TBB=OFF -DGTSAM_SUPPORT_NESTED_DISSECTION=OFF -DGTSAM_BUILD_WITH_MARCH_NATIVE=OFF \
+            -DGTSAM_BUILD_WITH_CCACHE=OFF -DGTSAM_BUILD_WITH_PRECOMPILED_HEADERS=OFF -DGTSAM_BUILD_WITH_WERROR=OFF
+          cmake --build /tmp/gtsam-build --parallel 2
+          cmake --install /tmp/gtsam-build
+      - uses: actions/cache/save@v4
+        if: steps.gtsam-cache.outputs.cache-hit != 'true'
+        with:
+          path: /tmp/gtsam-install
+          key: gtsam-4.3.0-71a25ca3-jazzy-container-x86-v1
+      - name: Build installed graph-only libodom and ROS adapter
+        shell: bash
+        run: |
+          export LD_LIBRARY_PATH="/tmp/gtsam-install/lib:/tmp/gtsam-install/lib64:${LD_LIBRARY_PATH:-}"
+          cmake -S .deps/libodom -B /tmp/core-build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+            -DCMAKE_INSTALL_PREFIX=/tmp/core-install -DCMAKE_PREFIX_PATH=/tmp/gtsam-install \
+            -DLIBODOM_WITH_MHERB=OFF -DLIBODOM_WITH_GTSAM=ON -DFETCHCONTENT_FULLY_DISCONNECTED=ON
+          cmake --build /tmp/core-build --parallel 2
+          cmake --install /tmp/core-build
+          source /opt/ros/jazzy/setup.bash
+          export CMAKE_PREFIX_PATH="/tmp/gtsam-install:${CMAKE_PREFIX_PATH:-}"
+          colcon build --paths . --cmake-args -DCMAKE_BUILD_TYPE=Release -Dlibodom_ROOT=/tmp/core-install -DODOM_ROS2_BACKENDS=gtsam_graph
+          colcon test --paths . --event-handlers console_direct+
+          colcon test-result --verbose
+          source install/setup.bash
+          ROS_DOMAIN_ID=74 python3 test/relative_smoke.py

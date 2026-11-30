@@ -2,6 +2,8 @@
 #include "odom_ros2/msg/quality_evidence.hpp"
 #include "odom_ros2/msg/estimate_status.hpp"
 #include "odom_ros2/msg/global_observation.hpp"
+#include "odom_ros2/msg/relative_observation.hpp"
+#include <odom/metric_motion.hpp>
 #include <odom/quality.hpp>
 #include "odom_ros2/backend_catalog.hpp"
 #include <rclcpp/rclcpp.hpp>
@@ -64,7 +66,7 @@ struct Input {
     int depth{10};
     bool reliable{};
     rclcpp::SubscriptionBase::SharedPtr subscription,quality_subscription;
-    std::string scan_topic;
+    std::string scan_topic,relative_stream;
     std::unique_ptr<odom::ISourceProcessor> scan_processor;
     std::size_t scan_max_beams{};
     std::unique_ptr<odom::ISourceProcessor> imu_processor;
@@ -83,6 +85,7 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
     using Quality=odom_ros2::msg::QualityEvidence;
     using EstimateStatus=odom_ros2::msg::EstimateStatus;
     using GlobalObservation=odom_ros2::msg::GlobalObservation;
+    using RelativeObservation=odom_ros2::msg::RelativeObservation;
     using GlobalPose=geometry_msgs::msg::PoseWithCovarianceStamped;
     std::unique_ptr<odom::Fusion> fusion_;
     std::shared_ptr<tf2_ros::Buffer> buffer_;
@@ -219,6 +222,30 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
         if(result->observation){in.sequence=s.sequence;fusion_->submit(*result->observation);}
     }
 #endif
+    void receive_relative(const std::string& id,const RelativeObservation& msg){
+        if(!active_||!fusion_||!clock_ok())return;
+        auto& in=inputs_.at(id);
+        if(!in.config.enabled)return;
+        const auto begin=stamp(msg.start_stamp.sec,msg.start_stamp.nanosec);
+        const auto end=stamp(msg.end_stamp.sec,msg.end_stamp.nanosec);
+        const auto handle=fusion_->source(id);
+        if(!begin||!end||*begin>=*end||*end>*last_clock_||!handle||
+           msg.timeline_epoch!=fusion_->timeline_epoch()||msg.source_generation!=handle->generation||
+           msg.sensor_frame!=in.config.sensor_frame||msg.reference_frame!=in.config.reference_frame||
+           msg.evidence_stream!=in.relative_stream||!msg.evidence_sequence||
+           (in.admission_floor&&*begin<=*in.admission_floor)){++in.bad;return;}
+        odom::MetricMotionSample s;
+        s.source=*handle;s.stamp=*end;s.start_stamp=*begin;s.sequence=msg.evidence_sequence;
+        s.sensor_frame=msg.sensor_frame;s.reference_frame=msg.reference_frame;
+        s.kind=odom::MetricMotionKind::relative_pose;s.metric_scale_known=true;s.rotation_observed=true;
+        s.value.assign(msg.delta.begin(),msg.delta.end());
+        s.covariance.assign(msg.covariance.begin(),msg.covariance.end());
+        s.arrival_stamp=*last_clock_;
+        s.evidence_ids.push_back({msg.evidence_stream,msg.evidence_epoch,msg.evidence_sequence});
+        auto result=odom::normalize_metric_motion(s,in.config);
+        if(result.status!=odom::Status::ok||!result.measurement){++in.bad;return;}
+        fusion_->submit(*result.measurement);
+    }
     void subscribe(Input& in){
         auto qos=rclcpp::QoS(rclcpp::KeepLast(in.depth));
         if(in.reliable)qos.reliable();else qos.best_effort();
@@ -234,6 +261,11 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
             return;
         }
 #endif
+        if(in.adapter=="relative_pose"){
+            in.subscription=create_subscription<RelativeObservation>(in.topic,qos,
+                [this,id](RelativeObservation::ConstSharedPtr m){receive_relative(id,*m);});
+            return;
+        }
         if(in.adapter=="odometry_twist")in.subscription=create_subscription<Odom>(in.topic,qos,[this,id](Odom::ConstSharedPtr m){
             receive(id,m->header.stamp,m->child_frame_id,twist(m->twist.twist),m->twist.covariance);});
         else if(in.adapter=="twist")in.subscription=create_subscription<geometry_msgs::msg::TwistWithCovarianceStamped>(in.topic,qos,[this,id](geometry_msgs::msg::TwistWithCovarianceStamped::ConstSharedPtr m){
@@ -387,6 +419,16 @@ public:
             odom::BackendRegistry registry;populate_registry(registry,options,base_);available_backends_=registry.available();
             current_backend_=param("backend",std::string("mherb.ekf"));auto backend=registry.create(current_backend_);
             if(!backend)throw std::runtime_error("backend unavailable");
+            const auto capabilities=backend->capabilities();
+            odom::TemporalOptions temporal;
+            const auto policy=param("temporal.policy",std::string("reject_late"));
+            if(policy=="fixed_lag")temporal.policy=odom::TemporalPolicy::fixed_lag;
+            else if(policy=="rewind_and_replay")temporal.policy=odom::TemporalPolicy::rewind_and_replay;
+            else if(policy!="reject_late")throw std::runtime_error("unsupported temporal policy");
+            const auto capacity=param("temporal.capacity",int64_t(256));
+            temporal.replay_window_ns=param("temporal.replay_window_ns",int64_t(1000000000));
+            if(capacity<=0||capacity>4096||temporal.replay_window_ns<=0)throw std::runtime_error("invalid temporal bounds");
+            temporal.capacity=static_cast<std::size_t>(capacity);
             std::vector<odom::SourceConfig> configs;
             auto ids=param("sources",std::vector<std::string>{});if(ids.size()>64)throw std::runtime_error("too many sources");
             std::set<std::string> topics;
@@ -396,7 +438,7 @@ public:
                 Input in;in.config.id=id;in.config.model=param(prefix+"model",std::string(""));in.adapter=param(prefix+"adapter",std::string(""));
                 in.topic=param(prefix+"topic",std::string(""));in.config.sensor_frame=param(prefix+"sensor_frame",base_);
                 in.config.reference_frame=param(prefix+"reference_frame",reference_);in.config.enabled=param(prefix+"enabled",true);
-                in.config.noise_scale=param(prefix+"noise_scale",1.);in.config.report_innovation=true;
+                in.config.noise_scale=param(prefix+"noise_scale",1.);in.config.report_innovation=param(prefix+"report_innovation",capabilities&&capabilities->innovation_statistics);
                 const auto gate=param(prefix+"innovation_gate_nis",0.);
                 if(!std::isfinite(gate)||gate<0)throw std::runtime_error("invalid innovation gate "+id);
                 if(gate>0)in.config.innovation_gate_nis=gate;
@@ -490,10 +532,18 @@ public:
                     health->schemas.insert(health->schemas.end(),schema.schemas.begin(),schema.schemas.end());
 #endif
                 }
+                if(in.adapter=="relative_pose"){
+                    const auto max_interval=param(prefix+"max_interval_ns",int64_t(1000000000));
+                    in.relative_stream=param(prefix+"evidence_stream",std::string(""));
+                    if(in.config.model!=odom::relative_pose_model||!capabilities||!capabilities->temporal.joint_intervals||
+                       !in.override_cov.empty()||max_interval<=0||in.relative_stream.empty()||in.relative_stream.size()>128||
+                       !lineage->complete)throw std::runtime_error("relative pose requires joint backend, explicit complete lineage and native covariance");
+                    in.config.max_interval_ns=max_interval;
+                }
                 if(!health->schemas.empty()){if(!odom::valid_health_policy(*health))throw std::runtime_error("invalid health policy "+id);in.config.health_policy=health;}
                 in.indices=axes(in.adapter,in.config.model);
                 if(in.topic.empty()||!topics.insert(in.topic).second||!good_frame(in.config.sensor_frame)||in.config.reference_frame!=reference_||
-                    ns<=0||depth<=0||depth>1000||(in.indices.empty()&&!in.gnss_processor)||(!in.override_cov.empty()&&!covariance_valid(in.override_cov,in.indices.size())))throw std::runtime_error("invalid source "+id);
+                    ns<=0||depth<=0||depth>1000||(in.indices.empty()&&!in.gnss_processor&&in.adapter!="relative_pose")||(!in.override_cov.empty()&&!covariance_valid(in.override_cov,in.indices.size())))throw std::runtime_error("invalid source "+id);
                 in.depth=static_cast<int>(depth);configs.push_back(in.config);inputs_.emplace(id,std::move(in));
             }
             buffer_=std::make_shared<tf2_ros::Buffer>(get_clock());
@@ -501,6 +551,7 @@ public:
             auto tf=std::make_shared<TF>(buffer_,get_clock()->get_clock_type());
             auto f=std::make_unique<odom::Fusion>(base_,std::move(backend),tf);
             if(f->configure_sources(configs)!=odom::Status::ok)throw std::runtime_error("unsupported source configuration");
+            if(f->configure_temporal(temporal)!=odom::Status::ok)throw std::runtime_error("unsupported temporal configuration");
             if(global_enabled_){
 #ifndef WITH_MHERB
                 throw std::runtime_error("global alignment requires installed mherb EKF correction");
