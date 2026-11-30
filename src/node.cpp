@@ -3,6 +3,8 @@
 #include "odom_ros2/msg/estimate_status.hpp"
 #include "odom_ros2/msg/global_observation.hpp"
 #include "odom_ros2/msg/global_correction.hpp"
+#include "odom_ros2/msg/global_posterior.hpp"
+#include "odom_ros2/srv/promote_global_posterior.hpp"
 #include <tuple>
 #include "odom_ros2/msg/relative_observation.hpp"
 #include <odom/metric_motion.hpp>
@@ -98,6 +100,8 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
     using EstimateStatus=odom_ros2::msg::EstimateStatus;
     using GlobalObservation=odom_ros2::msg::GlobalObservation;
     using GlobalCorrection=odom_ros2::msg::GlobalCorrection;
+    using Posterior=odom_ros2::msg::GlobalPosterior;
+    using Promote=odom_ros2::srv::PromoteGlobalPosterior;
     using RelativeObservation=odom_ros2::msg::RelativeObservation;
     using GlobalPose=geometry_msgs::msg::PoseWithCovarianceStamped;
     std::unique_ptr<odom::Fusion> fusion_;
@@ -110,7 +114,17 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
     rclcpp_lifecycle::LifecyclePublisher<EstimateStatus>::SharedPtr status_pub_;
     rclcpp::Subscription<Quality>::SharedPtr quality_sub_;
     std::uint64_t bad_evidence_{};
-    bool global_enabled_{},global_tf_{};
+    bool global_enabled_{},global_tf_{},posterior_enabled_{},promotion_enabled_{};
+    std::string posterior_stream_,posterior_topic_;
+    std::size_t posterior_budget_{256};
+    odom::Stamp posterior_age_{};
+    std::optional<Posterior> posterior_;
+    std::optional<std::pair<std::uint64_t,std::uint64_t>> posterior_watermark_;
+    odom::GlobalSelectionOptions selection_;
+    std::uint64_t posterior_accepted_{},posterior_rejected_{};
+    rclcpp::Subscription<Posterior>::SharedPtr posterior_sub_;
+    rclcpp_lifecycle::LifecyclePublisher<Posterior>::SharedPtr posterior_pub_;
+    rclcpp::Service<Promote>::SharedPtr promote_;
     std::string map_,global_stream_,global_sensor_,global_topic_;
     std::uint64_t global_accepted_{},global_rejected_{};
     odom::Status last_global_status_{odom::Status::uninitialized};
@@ -203,6 +217,7 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
         active_=false;timer_.reset();reset_.reset();switch_.reset();source_services_.clear();inputs_.clear();broadcaster_.reset();
         listener_.reset();fusion_.reset();buffer_.reset();odom_pub_.reset();diag_pub_.reset();
         status_pub_.reset();quality_sub_.reset();bad_evidence_=0;
+        posterior_sub_.reset();posterior_pub_.reset();promote_.reset();posterior_.reset();posterior_watermark_.reset();posterior_accepted_=posterior_rejected_=0;
         global_sub_.reset();global_pub_.reset();global_event_pub_.reset();global_reset_.reset();last_global_published_.reset();last_global_tf_.reset();last_global_tf_revision_.reset();last_global_event_.reset();global_accepted_=global_rejected_=0;last_global_status_=odom::Status::uninitialized;
         last_clock_.reset();last_published_.reset();clock_fault_=false;
     }
@@ -449,6 +464,84 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
         if(e->current)out.current=ros_transform(*e->current);
         global_event_pub_->publish(out);last_global_event_=identity;
     }
+    std::optional<odom::GlobalPosterior> decode_posterior(const Posterior& m)const{
+        const auto t=stamp(m.stamp.sec,m.stamp.nanosec);
+        if(!t||!last_clock_||*t>*last_clock_||*last_clock_-*t>posterior_age_||
+           m.timeline_epoch!=fusion_->timeline_epoch()||m.map_frame!=map_||m.base_frame!=base_||
+           m.evidence_stream!=posterior_stream_||!m.evidence_epoch||!m.evidence_sequence||
+           m.hypotheses.size()>posterior_budget_)return {};
+        odom::GlobalPosterior p;p.stamp=*t;p.timeline_epoch=m.timeline_epoch;p.map_frame=map_;p.base_frame=base_;
+        if(m.kind==Posterior::WEIGHTED_PARTICLES)p.kind=odom::GlobalPosteriorKind::weighted_particles;
+        else if(m.kind==Posterior::GAUSSIAN_MIXTURE)p.kind=odom::GlobalPosteriorKind::gaussian_mixture;
+        else return {};
+        p.observed_axes=m.observed_axes;p.hypotheses.reserve(m.hypotheses.size());
+        for(const auto& h:m.hypotheses){
+            odom::GlobalHypothesis z;z.weight=h.weight;z.map_pose=h.map_pose;
+            if(!h.covariance.empty()){
+                if(h.covariance.size()!=9)return {};
+                std::array<double,9> c;std::copy(h.covariance.begin(),h.covariance.end(),c.begin());z.covariance=c;
+            }
+            p.hypotheses.push_back(std::move(z));
+        }
+        if(odom::validate_global_posterior({*t,m.timeline_epoch,map_,base_,posterior_budget_},p)!=odom::Status::ok)return {};
+        return p;
+    }
+    void receive_posterior(const Posterior& m){
+        if(!active_||!posterior_enabled_||!fusion_||!clock_ok())return;
+        const auto identity=std::make_pair(m.evidence_epoch,m.evidence_sequence);
+        if((posterior_watermark_&&identity<=*posterior_watermark_)||!decode_posterior(m)){++posterior_rejected_;return;}
+        posterior_watermark_=identity;posterior_=m;++posterior_accepted_;
+        posterior_pub_->publish(m); // validated complete diagnostic distribution, no motion update
+    }
+    void configure_posterior(){
+        posterior_enabled_=param("global.posterior.enabled",false);
+        promotion_enabled_=param("global.posterior.promotion_enabled",false);
+        if(promotion_enabled_&&(!posterior_enabled_||!global_enabled_))throw std::runtime_error("promotion requires posterior and alignment");
+        if(!posterior_enabled_)return;
+        if(!good_frame(map_)||map_==base_||map_==reference_)throw std::runtime_error("invalid posterior map frame");
+        posterior_stream_=param("global.posterior.stream",std::string(""));
+        posterior_topic_=param("global.posterior.topic",std::string("~/posterior_input"));
+        const auto budget=param("global.posterior.max_hypotheses",int64_t(256));
+        posterior_age_=param("global.posterior.max_age_ns",int64_t(1000000000));
+        if(posterior_stream_.empty()||posterior_stream_.size()>128||posterior_topic_.empty()||
+           budget<1||budget>4096||posterior_age_<=0||posterior_age_>60000000000LL)
+            throw std::runtime_error("invalid posterior configuration");
+        posterior_budget_=static_cast<std::size_t>(budget);
+        // Resolve names to prevent self-subscription even through a remapping.
+        if(get_node_topics_interface()->resolve_topic_name(posterior_topic_,false)==
+           get_node_topics_interface()->resolve_topic_name("~/global_posterior",false))
+            throw std::runtime_error("posterior input/output must be distinct");
+        posterior_pub_=create_publisher<Posterior>("~/global_posterior",rclcpp::QoS(4).reliable());
+        if(!promotion_enabled_)return;
+        if(posterior_stream_==global_stream_)throw std::runtime_error("posterior and absolute stream identities must be distinct");
+        const std::string p="global.posterior.selection.";
+        selection_.minimum_mass=param(p+"minimum_mass",0.);
+        selection_.position_radius_m=param(p+"position_radius_m",0.);
+        selection_.yaw_radius_rad=param(p+"yaw_radius_rad",0.);
+        selection_.max_position_std_m=param(p+"max_position_std_m",0.);
+        selection_.max_yaw_std_rad=param(p+"max_yaw_std_rad",0.);
+        const auto distinct=param(p+"minimum_distinct_particles",int64_t(0));
+        auto cov=param(p+"covariance_floor",std::vector<double>{});
+        selection_.max_correction_translation_m=param(p+"max_correction_translation_m",0.);
+        selection_.max_correction_yaw_rad=param(p+"max_correction_yaw_rad",0.);
+        if(distinct<2||distinct>budget||!covariance_valid(cov,3))throw std::runtime_error("explicit calibrated selection required");
+        selection_.minimum_distinct_particles=static_cast<std::size_t>(distinct);
+        std::copy(cov.begin(),cov.end(),selection_.covariance_floor.begin());
+        // Core validates all selection parameters before inspecting the distribution.
+        odom::GlobalPosterior probe;probe.map_frame=map_;probe.base_frame=base_;
+        if(odom::select_global_particle_pose(probe,selection_,{posterior_stream_,1,1}).status==odom::Status::invalid_configuration)
+            throw std::runtime_error("invalid particle selection policy");
+        promote_=create_service<Promote>("~/promote_global_posterior",[this](const Promote::Request::SharedPtr q,Promote::Response::SharedPtr r){
+            odom::Status result=odom::Status::stale_generation;
+            if(active_&&clock_ok()&&posterior_&&q->timeline_epoch==posterior_->timeline_epoch&&
+               q->evidence_epoch==posterior_->evidence_epoch&&q->evidence_sequence==posterior_->evidence_sequence){
+                if(auto p=decode_posterior(*posterior_))
+                    result=fusion_->submit_global_posterior(*p,selection_,{posterior_stream_,q->evidence_epoch,q->evidence_sequence},q->relocalize);
+            }
+            r->success=result==odom::Status::ok;r->status=static_cast<int32_t>(result);
+            if(r->success){++global_accepted_;last_global_status_=result;publish_global_event();}
+        });
+    }
     void receive_global(const GlobalObservation& m){
         if(!active_||!global_enabled_||!fusion_||!clock_ok())return;
         auto reject=[this](odom::Status s){last_global_status_=s;++global_rejected_;};
@@ -513,6 +606,7 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
         key(status,"prediction_held",e.prediction_held?"true":"false");key(status,"trajectory_gap",e.trajectory_gap?"true":"false");
         if(e.planar_observability){key(status,"physical_rank",std::to_string(e.planar_observability->physical_rank));key(status,"supported_rank",std::to_string(e.planar_observability->supported_rank));}
         key(status,"adapter_evidence_rejected",std::to_string(bad_evidence_));
+        key(status,"posterior_accepted",std::to_string(posterior_accepted_));key(status,"posterior_rejected",std::to_string(posterior_rejected_));
         key(status,"global_valid",global_valid?"true":"false");key(status,"global_accepted",std::to_string(global_accepted_));key(status,"global_rejected",std::to_string(global_rejected_));key(status,"global_last_status",std::to_string(static_cast<int>(last_global_status_)));
         if(auto event=fusion_->last_global_correction())key(status,"global_revision",std::to_string(event->revision));
         msg.status.push_back(status);
@@ -811,13 +905,14 @@ public:
                 global_event_pub_=create_publisher<GlobalCorrection>("~/global_correction",rclcpp::QoS(16).reliable().transient_local());
 #endif
             }
+            configure_posterior();
             odom_pub_=create_publisher<Odom>("odom",10);diag_pub_=create_publisher<Diag>("diagnostics",10);status_pub_=create_publisher<EstimateStatus>("~/estimate_status",10);
             if(publish_tf_||global_tf_)broadcaster_=std::make_unique<tf2_ros::TransformBroadcaster>(*this);
             fusion_=std::move(f);
             reset_=create_service<std_srvs::srv::Trigger>("~/reset_timeline",[this](const std_srvs::srv::Trigger::Request::SharedPtr,std_srvs::srv::Trigger::Response::SharedPtr r){
                 if(active_){r->success=false;r->message="deactivate first";return;}
                 r->success=fusion_->reset_timeline(odom::ResetMode::reset_local_origin)==odom::Status::ok;
-                if(r->success){clock_fault_=false;last_clock_.reset();last_published_.reset();last_global_published_.reset();last_global_tf_.reset();last_global_tf_revision_.reset();last_global_event_.reset();for(auto& x:inputs_){x.second.sequence=0;x.second.reset_processors();x.second.admission_floor.reset();}}
+                if(r->success){clock_fault_=false;last_clock_.reset();last_published_.reset();last_global_published_.reset();last_global_tf_.reset();last_global_tf_revision_.reset();last_global_event_.reset();posterior_.reset();posterior_watermark_.reset();for(auto& x:inputs_){x.second.sequence=0;x.second.reset_processors();x.second.admission_floor.reset();}}
                 r->message=r->success?"reset":"reset rejected";});
             if(global_enabled_)global_reset_=create_service<std_srvs::srv::Trigger>("~/reset_global_alignment",[this](const std_srvs::srv::Trigger::Request::SharedPtr,std_srvs::srv::Trigger::Response::SharedPtr r){
                 const auto s=fusion_->reset_global_alignment();r->success=s==odom::Status::ok;if(r->success)publish_global_event();r->message=std::to_string(static_cast<int>(s));});
@@ -860,13 +955,14 @@ public:
             for(auto& x:inputs_)subscribe(x.second);
             quality_sub_=create_subscription<Quality>("~/quality",10,[this](Quality::ConstSharedPtr m){receive_quality(*m);});
             if(global_enabled_){global_sub_=create_subscription<GlobalObservation>(global_topic_,10,[this](GlobalObservation::ConstSharedPtr m){receive_global(*m);});global_pub_->on_activate();global_event_pub_->on_activate();}
+            if(posterior_enabled_){posterior_sub_=create_subscription<Posterior>(posterior_topic_,rclcpp::QoS(4).reliable(),[this](Posterior::ConstSharedPtr m){receive_posterior(*m);});posterior_pub_->on_activate();}
             odom_pub_->on_activate();diag_pub_->on_activate();status_pub_->on_activate();active_=true;
             timer_=create_wall_timer(100ms,[this]{publish();});return CB::SUCCESS;
-        }catch(const std::exception& e){active_=false;timer_.reset();quality_sub_.reset();global_sub_.reset();for(auto& x:inputs_){x.second.subscription.reset();x.second.quality_subscription.reset();}RCLCPP_ERROR(get_logger(),"%s",e.what());return CB::FAILURE;}
+        }catch(const std::exception& e){active_=false;timer_.reset();quality_sub_.reset();global_sub_.reset();posterior_sub_.reset();posterior_.reset();for(auto& x:inputs_){x.second.subscription.reset();x.second.quality_subscription.reset();}RCLCPP_ERROR(get_logger(),"%s",e.what());return CB::FAILURE;}
     }
     CB on_deactivate(const rclcpp_lifecycle::State&)override{
-        active_=false;timer_.reset();quality_sub_.reset();global_sub_.reset();for(auto& x:inputs_){x.second.subscription.reset();x.second.quality_subscription.reset();}
-        odom_pub_->on_deactivate();diag_pub_->on_deactivate();status_pub_->on_deactivate();if(global_pub_)global_pub_->on_deactivate();if(global_event_pub_)global_event_pub_->on_deactivate();return CB::SUCCESS;
+        active_=false;timer_.reset();quality_sub_.reset();global_sub_.reset();posterior_sub_.reset();posterior_.reset();for(auto& x:inputs_){x.second.subscription.reset();x.second.quality_subscription.reset();}
+        odom_pub_->on_deactivate();diag_pub_->on_deactivate();status_pub_->on_deactivate();if(global_pub_)global_pub_->on_deactivate();if(global_event_pub_)global_event_pub_->on_deactivate();if(posterior_pub_)posterior_pub_->on_deactivate();return CB::SUCCESS;
     }
     CB on_cleanup(const rclcpp_lifecycle::State&)override{clear();return CB::SUCCESS;}
     CB on_shutdown(const rclcpp_lifecycle::State&)override{clear();return CB::SUCCESS;}

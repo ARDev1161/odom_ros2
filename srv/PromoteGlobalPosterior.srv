@@ -1,0 +1,8 @@
+# Explicit request for exact last validated posterior; never automatic.
+uint64 timeline_epoch
+uint64 evidence_epoch
+uint64 evidence_sequence
+bool relocalize
+---
+bool success
+int32 status

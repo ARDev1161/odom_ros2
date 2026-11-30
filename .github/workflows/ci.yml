@@ -64,6 +64,7 @@ jobs:
           ROS_DOMAIN_ID=75 python3 test/encoder_smoke.py
           ROS_DOMAIN_ID=76 python3 test/partial_smoke.py
           ROS_DOMAIN_ID=77 python3 test/quality_policy_smoke.py
+          ROS_DOMAIN_ID=81 python3 test/global_posterior_smoke.py
           ROS_DOMAIN_ID=74 python3 test/relative_smoke.py --reject-only
 
   graph:
