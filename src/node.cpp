@@ -148,7 +148,7 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
         auto& in=inputs_.at(id);
         if(!in.config.enabled)return;
         auto s=stamp(time.sec,time.nanosec);
-        const auto expected=in.adapter=="pose_position"?in.config.reference_frame:in.config.sensor_frame;
+        const auto expected=(in.adapter=="pose_position"||in.adapter=="pose_heading")?in.config.reference_frame:in.config.sensor_frame;
         if(!s||*s>*last_clock_||(in.admission_floor&&*s<=*in.admission_floor)||frame!=expected){++in.bad;return;}
         auto handle=fusion_->source(id);if(!handle){++in.bad;return;}
         if(in.sequence==std::numeric_limits<std::uint64_t>::max()){++in.bad;return;}
@@ -292,7 +292,18 @@ class Node final:public rclcpp_lifecycle::LifecycleNode {
 #ifdef WITH_IMU_EVIDENCE
             receive_imu_evidence(id,*m);
 #endif
+            if(m->angular_velocity_covariance[0]==-1){++inputs_.at(id).bad;return;}
             receive(id,m->header.stamp,m->header.frame_id,std::array<double,3>{m->angular_velocity.x,m->angular_velocity.y,m->angular_velocity.z},m->angular_velocity_covariance);});
+        else if(in.adapter=="imu_ahrs")in.subscription=create_subscription<sensor_msgs::msg::Imu>(in.topic,qos,[this,id](sensor_msgs::msg::Imu::ConstSharedPtr m){
+            const auto& q=m->orientation;
+            auto yaw=planar_heading(q.x,q.y,q.z,q.w);
+            if(!yaw||m->orientation_covariance[0]==-1){++inputs_.at(id).bad;return;}
+            receive(id,m->header.stamp,m->header.frame_id,std::array<double,3>{0.,0.,*yaw},m->orientation_covariance);});
+        else if(in.adapter=="pose_heading")in.subscription=create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(in.topic,qos,[this,id](geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr m){
+            const auto& q=m->pose.pose.orientation;
+            auto yaw=planar_heading(q.x,q.y,q.z,q.w);
+            if(!yaw){++inputs_.at(id).bad;return;}
+            receive(id,m->header.stamp,m->header.frame_id,std::array<double,6>{0.,0.,0.,0.,0.,*yaw},m->pose.covariance);});
         else if(in.adapter=="pose_position")in.subscription=create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(in.topic,qos,[this,id](geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr m){
             const auto& p=m->pose.pose.position;
             receive(id,m->header.stamp,m->header.frame_id,std::array<double,6>{p.x,p.y,p.z,0,0,0},m->pose.covariance);});
@@ -570,6 +581,11 @@ public:
 #endif
                 }
                 if(!health->schemas.empty()){if(!odom::valid_health_policy(*health))throw std::runtime_error("invalid health policy "+id);in.config.health_policy=health;}
+                if(in.adapter=="imu_ahrs"||in.adapter=="pose_heading"){
+                    if(!lineage->complete)throw std::runtime_error("heading requires explicit complete provenance "+id);
+                    if(in.adapter=="imu_ahrs"&&param(prefix+"orientation_reference_frame",std::string(""))!=reference_)
+                        throw std::runtime_error("AHRS reference must be explicitly aligned with odom "+id);
+                }
                 in.indices=axes(in.adapter,in.config.model);
                 if(in.topic.empty()||!topics.insert(in.topic).second||!good_frame(in.config.sensor_frame)||in.config.reference_frame!=reference_||
                     ns<=0||depth<=0||depth>1000||(in.indices.empty()&&!in.gnss_processor&&!in.encoder_processor)||(!in.override_cov.empty()&&!covariance_valid(in.override_cov,in.indices.size())))throw std::runtime_error("invalid source "+id);

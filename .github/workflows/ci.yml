@@ -62,3 +62,4 @@ jobs:
           ROS_DOMAIN_ID=72 python3 test/bag_replay.py
           ROS_DOMAIN_ID=73 python3 test/gnss_smoke.py
           ROS_DOMAIN_ID=75 python3 test/encoder_smoke.py
+          ROS_DOMAIN_ID=76 python3 test/partial_smoke.py
