@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ARDev1161/libodom
-          ref: 25f647ce3e8affaebfaca376d335a5a5a85eb409
+          ref: cb934219a3d5f331ffd64d273e9049413aa208ce
           path: .deps/libodom
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -77,7 +77,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ARDev1161/libodom
-          ref: 25f647ce3e8affaebfaca376d335a5a5a85eb409
+          ref: cb934219a3d5f331ffd64d273e9049413aa208ce
           path: .deps/libodom
           persist-credentials: false
       - uses: actions/checkout@v4
